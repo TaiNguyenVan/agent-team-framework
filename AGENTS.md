@@ -23,8 +23,6 @@ py -3 -m unittest tests.test_framework.ToolTests.test_path_traversal_is_blocked
 
 Run from the repo root: the default workspace (`workspace-demo`) and database (`data/agent-team.db`) are relative to the current directory.
 
-Known failure on Windows: `test_mock_workflow_completes_after_approval` errors with `WinError 32` during temp directory cleanup. `Store` uses `with self._connect() as conn`, which commits but does not close the SQLite connection, so `test.db` stays locked.
-
 ## Configuration
 
 Settings come only from environment variables (`app/config.py`); `.env` files are not loaded, and `.env.example` is just a reference. Mock mode is the default unless both `COMPANY_AI_BASE_URL` and `COMPANY_AI_API_KEY` are set (`AI_*` equivalents also work); `AGENT_MOCK` overrides either way. The base URL should normally end in `/v1`; the provider appends `/chat/completions`.

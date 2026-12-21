@@ -1,10 +1,13 @@
+import sqlite3
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from app.agents import AGENT_BY_ID, agent_tree
 from app.config import Settings
+from app.store import Store
 from app.tools import ToolError, ToolExecutor
 from app.workflow import WorkflowManager
 
@@ -42,6 +45,36 @@ class ToolTests(unittest.TestCase):
             )
             self.assertIn("rejected", result)
             self.assertFalse((Path(tmp) / "x.txt").exists())
+
+
+class StoreTests(unittest.TestCase):
+    def test_connections_are_closed(self):
+        # An open connection keeps the database file locked on Windows, which
+        # breaks temp directory cleanup (WinError 32).
+        with tempfile.TemporaryDirectory() as tmp:
+            opened: list[sqlite3.Connection] = []
+            real_connect = sqlite3.connect
+
+            def tracking_connect(*args, **kwargs):
+                conn = real_connect(*args, **kwargs)
+                opened.append(conn)
+                return conn
+
+            with mock.patch("app.store.sqlite3.connect", side_effect=tracking_connect):
+                store = Store(Path(tmp) / "test.db")
+                run = store.create_run("task")
+                store.update_run(run["id"], status="running")
+                store.list_runs()
+                store.add_event(run["id"], "RUN_STARTED", "started")
+                store.list_events(run["id"])
+                approval = store.create_approval(run["id"], "developer", "write_file", {})
+                store.decide_approval(approval["id"], "approved")
+                store.list_approvals(run["id"])
+
+            self.assertGreater(len(opened), 0)
+            for conn in opened:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    conn.execute("SELECT 1")
 
 
 class WorkflowTests(unittest.TestCase):
