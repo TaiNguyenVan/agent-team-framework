@@ -51,6 +51,8 @@ class Store:
                     status TEXT NOT NULL,
                     result TEXT,
                     error TEXT,
+                    workflow TEXT NOT NULL DEFAULT 'feature',
+                    target TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -77,14 +79,25 @@ class Store:
                 );
                 """
             )
+            # Databases created before workflows existed lack these columns.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            if "workflow" not in columns:
+                conn.execute(
+                    "ALTER TABLE runs ADD COLUMN workflow TEXT NOT NULL DEFAULT 'feature'"
+                )
+            if "target" not in columns:
+                conn.execute("ALTER TABLE runs ADD COLUMN target TEXT")
 
-    def create_run(self, task: str) -> dict:
+    def create_run(self, task: str, workflow: str = "feature", target: str | None = None) -> dict:
         run_id = uuid.uuid4().hex[:12]
         now = utc_now()
         with self._connection() as conn:
             conn.execute(
-                "INSERT INTO runs(id, task, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (run_id, task, "queued", now, now),
+                """
+                INSERT INTO runs(id, task, status, workflow, target, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, task, "queued", workflow, target, now, now),
             )
         return self.get_run(run_id)  # type: ignore[return-value]
 

@@ -126,11 +126,19 @@ Prompt hiện tại yêu cầu Markdown rõ ràng, nhưng chưa ép schema cứn
 | Unit/Integration/System Test | Có | Không | Có, cần approval |
 | Tester, QA | Có | Không | Không |
 
+Trong workflow `code-review`, mọi agent tham gia đều được cấp thêm tool git chỉ đọc (`git_diff`, `git_log`, `git_show`) và không có tool ghi file/chạy lệnh. Tool git chỉ chạy khi workspace chính là thư mục gốc của một git repository.
+
 Nguyên tắc: cấp quyền tối thiểu cho từng vai trò. Agent lập kế hoạch không cần quyền sửa code; agent kiểm chứng không nên tự sửa sản phẩm rồi tự đánh giá.
 
 ## 5. Cách team xử lý một yêu cầu
 
-Ví dụ yêu cầu: “Thêm health check cho API.”
+Không phải yêu cầu nào cũng cần cả team. Người dùng chọn workflow khi tạo run:
+
+- `feature` — tính năng mới: cả 13 agent (ví dụ bên dưới).
+- `bugfix` — sửa lỗi: Investigator → Analyzer → Developer → Unit Test → QA.
+- `code-review` — review một thay đổi git: Analyzer → Researcher → Architect → Tech Lead → QA, chỉ đọc. Xem `architecture.md` mục 5 về cách review đi từ diff ra các tính năng liên quan.
+
+Ví dụ workflow `feature` với yêu cầu: “Thêm health check cho API.”
 
 1. PO viết acceptance criteria: endpoint trả trạng thái, có test, không lộ secret.
 2. Scrum Master chia việc và definition of done.
@@ -147,6 +155,7 @@ Ví dụ yêu cầu: “Thêm health check cho API.”
 ## 6. Điểm cần cải tiến dần
 
 - Cho phép PO hỏi lại người dùng khi yêu cầu mơ hồ.
+- Tự chọn workflow từ nội dung yêu cầu (hiện người dùng chọn).
 - Chạy song song Researcher/Analyzer/Investigator.
 - Chạy song song ba nhánh test khi độc lập.
 - Thêm vòng lặp sửa lỗi: QA/Test fail → Developer sửa → test lại, có giới hạn số vòng.

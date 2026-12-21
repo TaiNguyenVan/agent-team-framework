@@ -19,6 +19,9 @@ DASHBOARD_HTML = r'''<!doctype html>
     .agent { border:1px dashed #465362; padding:8px; margin:0 0 8px; }
     .sub { margin-left:22px; border-style:dotted; }
     .status { float:right; color:var(--muted); } .running{color:var(--green)} .waiting_approval{color:var(--orange)} .done{color:#8fb8dd}
+    .agent.skipped { opacity:.35; } .status.skipped{color:var(--muted); font-style:italic}
+    select, input { width:100%; background:#070a0d; color:var(--text); border:1px dashed #465362; padding:7px; font:inherit; margin:0 0 8px; }
+    label { display:block; color:var(--muted); font-size:11px; margin:0 0 4px; }
     .event { border-bottom:1px solid #1d2731; padding:7px 0; white-space:pre-wrap; word-break:break-word; }
     .approval { border:1px dashed var(--orange); padding:10px; margin:10px 0; white-space:pre-wrap; word-break:break-word; }
     @media (max-width:1100px){ main{grid-template-columns:260px minmax(0,1fr);} #right{grid-column:1/-1;} }
@@ -33,6 +36,13 @@ DASHBOARD_HTML = r'''<!doctype html>
 <main>
   <section>
     <h2>New run</h2>
+    <label for="workflow">Workflow</label>
+    <select id="workflow" onchange="onWorkflowChange()"></select>
+    <div id="workflowInfo" class="muted" style="margin:0 0 8px"></div>
+    <div id="targetBox" style="display:none">
+      <label for="target">Git target (ref hoặc range)</label>
+      <input id="target" placeholder="main...dev" value="main...dev" />
+    </div>
     <textarea id="task" placeholder="Nhập yêu cầu công việc...">Tạo một tính năng nhỏ và kiểm chứng bằng test.</textarea>
     <p><button class="primary" onclick="createRun()">Run agent team</button>
     <button onclick="cancelRun()">Cancel</button></p>
@@ -64,17 +74,39 @@ async function loadMeta(){
   document.getElementById('meta').textContent = `${h.provider_mode} · ${h.model}`;
   const agents = await api('/api/agents');
   renderTree(agents.agents, {});
+  workflows = (await api('/api/workflows')).workflows;
+  document.getElementById('workflow').innerHTML = workflows.map(w=>`<option value="${esc(w.id)}">${esc(w.name)}</option>`).join('');
+  onWorkflowChange();
 }
+let workflows = [];
+function selectedWorkflow(){
+  return workflows.find(w => w.id === document.getElementById('workflow').value);
+}
+function onWorkflowChange(){
+  const w = selectedWorkflow();
+  if (!w) return;
+  document.getElementById('workflowInfo').textContent = `${w.description} (${w.agents.length} agents${w.read_only?', read-only':''})`;
+  document.getElementById('targetBox').style.display = w.requires_target ? '' : 'none';
+  if (!currentRunId) renderTree(agentsCache, Object.fromEntries(allAgentIds().map(id => [id, w.agents.includes(id)?'idle':'skipped'])));
+}
+let agentsCache = [];
+function allAgentIds(){ return agentsCache.flatMap(p => [p.id, ...p.subagents.map(s=>s.id)]); }
 function agentHtml(a, statuses, sub=false){
   const st = statuses[a.id] || 'idle';
-  return `<div class="agent ${sub?'sub':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div></div>`;
+  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div></div>`;
 }
 function renderTree(tree, statuses){
+  agentsCache = tree;
   document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses) + p.subagents.map(s=>agentHtml(s,statuses,true)).join('')).join('');
 }
 async function createRun(){
   const task = document.getElementById('task').value;
-  const run = await api('/api/runs', {method:'POST', body:JSON.stringify({task})});
+  const w = selectedWorkflow();
+  const body = {task, workflow: w ? w.id : undefined};
+  if (w && w.requires_target) body.target = document.getElementById('target').value;
+  let run;
+  try { run = await api('/api/runs', {method:'POST', body:JSON.stringify(body)}); }
+  catch (err) { document.getElementById('runInfo').innerHTML = `<span style="color:var(--red)">${esc(err.message)}</span>`; return; }
   currentRunId = run.id;
   await poll();
   clearInterval(timer); timer = setInterval(poll, 1200);
@@ -91,7 +123,7 @@ async function decide(approvalId, decision){
 async function poll(){
   if (!currentRunId) return;
   const run = await api(`/api/runs/${currentRunId}`);
-  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br>${esc(run.task)}` + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
   renderTree(run.agents, run.agent_status || {});
   const pending = (run.approvals||[]).filter(a=>a.status==='pending');
   document.getElementById('approvals').innerHTML = pending.map(a=>`

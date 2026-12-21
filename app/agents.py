@@ -243,21 +243,5 @@ def agent_tree() -> list[dict]:
     return tree
 
 
-# The first workflow is deliberately sequential. It is easy to understand,
-# debug, and run against one company endpoint. Parallelism can be added later
-# for independent research/test stages.
-WORKFLOW: tuple[tuple[str, str], ...] = (
-    ("po", "Define product outcome and acceptance criteria"),
-    ("scrum-master", "Create sprint plan and definition of done"),
-    ("architect", "Design the solution architecture"),
-    ("tech-lead", "Create the implementation plan"),
-    ("researcher", "Research facts and constraints"),
-    ("analyzer", "Analyze existing code and impact"),
-    ("investigator", "Investigate risks and uncertain behavior"),
-    ("developer", "Implement the smallest correct increment"),
-    ("unit-test", "Design/run unit tests"),
-    ("integration-test", "Design/run integration tests"),
-    ("system-test", "Design/run system tests"),
-    ("tester", "Summarize test strategy and evidence"),
-    ("qa", "Final QA review and go/no-go"),
-)
+# Which agents run, and in what order, is defined per workflow in
+# app/workflows.py.

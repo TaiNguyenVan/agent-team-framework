@@ -147,7 +147,8 @@ agent-team-framework/
 ├── README.md
 ├── .env.example
 ├── app/
-│   ├── agents.py       # Định nghĩa team và workflow
+│   ├── agents.py       # Định nghĩa team
+│   ├── workflows.py    # Workflow: feature, bugfix, code-review
 │   ├── config.py       # Đọc cấu hình từ biến môi trường
 │   ├── provider.py     # Mock provider + OpenAI-compatible provider
 │   ├── tools.py        # Tool file/shell có sandbox và approval
@@ -182,7 +183,7 @@ agent-team-framework/
 
 ## Giới hạn v0.1
 
-- Workflow tuần tự, chưa chạy song song.
+- Workflow tuần tự, chưa chạy song song. Người dùng chọn workflow (`feature`, `bugfix`, `code-review`); chưa tự chọn theo yêu cầu.
 - Chưa nối MCP và skill thật.
 - Chưa có profile Company/Home hoàn chỉnh; v0.1 ưu tiên endpoint công ty kiểu OpenAI và mock mode.
 - Chưa stream token từ model; dashboard nhận event theo polling, API có SSE cho event.

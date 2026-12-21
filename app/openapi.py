@@ -19,6 +19,12 @@ OPENAPI = {
                 "responses": {"200": {"description": "Agent tree"}},
             }
         },
+        "/api/workflows": {
+            "get": {
+                "summary": "List workflows a run can use (feature, bugfix, code-review)",
+                "responses": {"200": {"description": "Workflow list"}},
+            }
+        },
         "/api/runs": {
             "get": {
                 "summary": "List recent runs",
@@ -33,13 +39,32 @@ OPENAPI = {
                             "schema": {
                                 "type": "object",
                                 "required": ["task"],
-                                "properties": {"task": {"type": "string"}},
+                                "properties": {
+                                    "task": {"type": "string"},
+                                    "workflow": {
+                                        "type": "string",
+                                        "enum": ["feature", "bugfix", "code-review"],
+                                        "default": "feature",
+                                    },
+                                    "target": {
+                                        "type": "string",
+                                        "description": "Git ref or range to review, e.g. main...dev. "
+                                        "Required by code-review.",
+                                    },
+                                },
                             },
-                            "example": {"task": "Add a health-check feature and test it"},
+                            "example": {
+                                "task": "Review the workflow profile change",
+                                "workflow": "code-review",
+                                "target": "main...dev",
+                            },
                         }
                     },
                 },
-                "responses": {"201": {"description": "Run created"}},
+                "responses": {
+                    "201": {"description": "Run created"},
+                    "400": {"description": "Empty task, unknown workflow, or missing/invalid target"},
+                },
             },
         },
         "/api/runs/{run_id}": {

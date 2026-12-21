@@ -60,6 +60,26 @@ Lấy cây primary agent/subagent.
 }
 ```
 
+## GET /api/workflows
+
+Liệt kê các workflow mà một run có thể dùng.
+
+```json
+{
+  "workflows": [
+    {
+      "id": "code-review",
+      "name": "Code review",
+      "description": "Read-only review of a git change ...",
+      "agents": ["analyzer", "researcher", "architect", "tech-lead", "qa"],
+      "result_agent": "qa",
+      "read_only": true,
+      "requires_target": true
+    }
+  ]
+}
+```
+
 ## POST /api/runs
 
 Tạo và bắt đầu một run.
@@ -72,9 +92,22 @@ Request:
 }
 ```
 
-Response `201`: run detail, gồm `id`, `status`, `events`, `approvals`, `agent_status`, `agents`.
+Trường tùy chọn:
 
-Lỗi `400` nếu `task` rỗng.
+- `workflow`: `feature` (mặc định), `bugfix` hoặc `code-review`.
+- `target`: git ref hoặc range, vd. `main...dev`, `HEAD~1..HEAD`. Bắt buộc với `code-review`; workspace phải là thư mục gốc của git repository.
+
+```json
+{
+  "task": "Review thay đổi workflow profile",
+  "workflow": "code-review",
+  "target": "main...dev"
+}
+```
+
+Response `201`: run detail, gồm `id`, `status`, `workflow`, `target`, `events`, `approvals`, `agent_status`, `agents`. Agent không thuộc workflow có trạng thái `skipped`.
+
+Lỗi `400` nếu `task` rỗng, `workflow` không tồn tại, hoặc workflow cần `target` mà `target` thiếu/không hợp lệ/workspace không phải git repository.
 
 PowerShell:
 

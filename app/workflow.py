@@ -5,11 +5,18 @@ import threading
 import time
 from typing import Any
 
-from .agents import AGENT_BY_ID, WORKFLOW, agent_tree
+from .agents import AGENT_BY_ID, agent_tree
 from .config import Settings
 from .provider import build_provider
 from .store import Store
-from .tools import ToolExecutor
+from .tools import ToolError, ToolExecutor, is_valid_git_target
+from .workflows import (
+    DEFAULT_WORKFLOW,
+    WORKFLOWS,
+    WorkflowDefinition,
+    WorkflowStep,
+    effective_tools,
+)
 
 
 class WorkflowManager:
@@ -30,16 +37,40 @@ class WorkflowManager:
         self._agent_status: dict[str, dict[str, str]] = {}
         self._lock = threading.Lock()
 
-    def create_run(self, task: str) -> dict:
+    def create_run(
+        self, task: str, workflow: str | None = None, target: str | None = None
+    ) -> dict:
         task = task.strip()
         if not task:
             raise ValueError("task must not be empty")
-        run = self.store.create_run(task)
+        definition = WORKFLOWS.get(workflow or DEFAULT_WORKFLOW)
+        if definition is None:
+            raise ValueError(
+                f"unknown workflow {workflow!r}; expected one of: {', '.join(WORKFLOWS)}"
+            )
+        target = (target or "").strip() or None
+        if definition.requires_target:
+            if not target:
+                raise ValueError(f"workflow {definition.id!r} requires a git target, e.g. main...dev")
+            if not is_valid_git_target(target):
+                raise ValueError(f"invalid git target: {target!r}")
+            try:
+                ToolExecutor(self.settings.workspace, lambda *_: False).require_git_root()
+            except ToolError as exc:
+                raise ValueError(f"workflow {definition.id!r} needs a git workspace: {exc}") from exc
+
+        run = self.store.create_run(task, definition.id, target)
         run_id = run["id"]
         with self._lock:
             self._cancel_flags[run_id] = threading.Event()
-            self._agent_status[run_id] = {agent_id: "idle" for agent_id in AGENT_BY_ID}
-        thread = threading.Thread(target=self._run_workflow, args=(run_id, task), daemon=True)
+            # Agents the workflow does not use are shown as skipped.
+            self._agent_status[run_id] = {
+                agent_id: "idle" if agent_id in definition.agent_ids else "skipped"
+                for agent_id in AGENT_BY_ID
+            }
+        thread = threading.Thread(
+            target=self._run_workflow, args=(run_id, task, definition, target), daemon=True
+        )
         thread.start()
         return self.get_run_detail(run_id)  # type: ignore[return-value]
 
@@ -138,7 +169,9 @@ class WorkflowManager:
             self.store.update_run(run_id, status="running")
         return decision
 
-    def _run_workflow(self, run_id: str, task: str) -> None:
+    def _run_workflow(
+        self, run_id: str, task: str, workflow: WorkflowDefinition, target: str | None
+    ) -> None:
         context: dict[str, str] = {}
         try:
             self.store.update_run(run_id, status="running")
@@ -146,16 +179,21 @@ class WorkflowManager:
                 run_id,
                 "RUN_STARTED",
                 "Agile agent team run started",
-                data={"provider_mode": self.settings.provider_mode, "model": self.settings.model},
+                data={
+                    "provider_mode": self.settings.provider_mode,
+                    "model": self.settings.model,
+                    "workflow": workflow.id,
+                    "target": target,
+                },
             )
 
-            for agent_id, stage_title in WORKFLOW:
+            for step in workflow.steps:
                 if self._is_cancelled(run_id):
                     raise InterruptedError("Run cancelled by user")
-                output = self._run_agent(run_id, task, context, agent_id, stage_title)
-                context[agent_id] = output
+                output = self._run_agent(run_id, task, context, workflow, step, target)
+                context[step.agent_id] = output
 
-            result = context.get("qa", "")
+            result = context.get(workflow.result_agent, "")
             self.store.update_run(run_id, status="completed", result=result)
             self.store.add_event(run_id, "RUN_FINISHED", "Run completed")
         except InterruptedError as exc:
@@ -170,9 +208,12 @@ class WorkflowManager:
         run_id: str,
         task: str,
         context: dict[str, str],
-        agent_id: str,
-        stage_title: str,
+        workflow: WorkflowDefinition,
+        step: WorkflowStep,
+        target: str | None,
     ) -> str:
+        agent_id = step.agent_id
+        stage_title = step.title
         agent = AGENT_BY_ID[agent_id]
         self._set_agent_status(run_id, agent_id, "running")
         self.store.add_event(
@@ -187,9 +228,12 @@ class WorkflowManager:
             f"## Output from {previous_id}\n{output[:6000]}"
             for previous_id, output in context.items()
         )
+        stage = stage_title + (f"\n\n{step.instructions}" if step.instructions else "")
         user_prompt = (
             f"# User task\n{task}\n\n"
-            f"# Your stage\n{stage_title}\n\n"
+            f"# Workflow\n{workflow.name}: {workflow.description}\n\n"
+            + (f"# Review target\n{target}\n\n" if target else "")
+            + f"# Your stage\n{stage}\n\n"
             f"# Prior team outputs\n{prior or '(none yet)'}\n\n"
             "Produce your handoff for the next stage."
         )
@@ -204,7 +248,8 @@ class WorkflowManager:
                 run_id, aid, action, payload
             ),
         )
-        tool_schemas = executor.schemas_for(agent.tools) if agent.tools else None
+        tools = effective_tools(workflow, step, agent)
+        tool_schemas = executor.schemas_for(tools) if tools else None
 
         final_content = ""
         for _step in range(self.settings.max_tool_steps + 1):
@@ -239,6 +284,10 @@ class WorkflowManager:
                     data={"tool": tool_name, "arguments": arguments},
                 )
                 try:
+                    # Only tools granted to this step may run, whatever the
+                    # model asks for; read-only workflows depend on this.
+                    if tool_name not in tools:
+                        raise ToolError(f"Tool not available in this stage: {tool_name}")
                     tool_output = executor.execute(agent_id, tool_name, arguments)
                     event_type = "TOOL_CALL_FINISHED"
                 except Exception as exc:

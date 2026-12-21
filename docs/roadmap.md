@@ -53,6 +53,15 @@ Mục tiêu: dùng cùng team ở nhà với Claude API key.
 
 ## v0.5 — Workflow thông minh hơn
 
+Đã có (làm sớm):
+
+- Workflow profile do người dùng chọn: `feature`, `bugfix`, `code-review`.
+- Code review chỉ đọc, đọc diff git rồi mở rộng ra caller, tính năng liên quan, test và kiến trúc.
+
+Còn lại:
+
+- Tự chọn workflow từ nội dung yêu cầu.
+
 - Chạy song song Researcher/Analyzer/Investigator.
 - Chạy song song Unit/Integration/System Test khi độc lập.
 - Vòng lặp Developer sửa lỗi sau test/QA fail, có giới hạn.
