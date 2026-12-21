@@ -2,10 +2,14 @@
 
 ## Nguyên tắc mặc định
 
-- Server bind `127.0.0.1`, chỉ máy local truy cập được.
+- Server chỉ bind địa chỉ loopback; `AGENT_HOST=0.0.0.0` hoặc IP mạng làm server từ chối khởi động.
+- Server chỉ trả lời request có `Host` local và (nếu có) `Origin` local; `POST` phải là JSON. Nhờ vậy trang web khác đang mở trong trình duyệt không gọi được API, kể cả qua DNS rebinding.
 - API key chỉ lấy từ biến môi trường.
 - API `/health` chỉ báo key đã cấu hình hay chưa, không trả giá trị key.
-- Agent chỉ truy cập file trong `AGENT_WORKSPACE`.
+- Agent chỉ truy cập file trong `AGENT_WORKSPACE`. Symlink trỏ ra ngoài workspace bị bỏ qua khi liệt kê/tìm kiếm và bị chặn khi đọc.
+- `write_file` không được ghi vào `.git/` (hook hoặc config có thể làm git chạy chương trình sau này, ngoài approval).
+- Approval chỉ được quyết định một lần, và chỉ qua đúng run sở hữu nó.
+- Workflow `code-review` chỉ đọc: không có tool ghi file/chạy lệnh, và agent không chạy được tool không được cấp.
 - Ghi file và chạy lệnh cần approval.
 - Agent lập kế hoạch không có tool sửa code.
 - Researcher/Analyzer/Investigator/QA chỉ đọc.
@@ -25,7 +29,17 @@ Code, tài liệu, issue, web page hoặc MCP output có thể chứa chỉ dẫ
 
 ### API chưa có authentication
 
-Không đặt `AGENT_HOST=0.0.0.0` và không mở cổng ra mạng LAN/internet ở v0.1. Nếu cần truy cập từ máy khác, phải thêm authentication, authorization, HTTPS và audit log trước.
+Server từ chối bind địa chỉ không phải loopback. Đừng đưa cổng ra mạng LAN/internet bằng cách khác (port forwarding, reverse proxy, tunnel): mọi tiến trình hoặc người có thể gửi request với `Host` local đều điều khiển được agent, kể cả duyệt `run_command`. Nếu cần truy cập từ máy khác, phải thêm authentication, authorization, HTTPS và audit log trước.
+
+Mọi chương trình đang chạy trên cùng máy vẫn gọi được API. Kiểm tra Host/Origin chỉ chặn trang web trong trình duyệt, không chặn tiến trình local.
+
+### Endpoint AI dùng HTTP
+
+Nếu `COMPANY_AI_BASE_URL` là `http://`, API key và toàn bộ prompt (gồm cả code trong workspace) đi qua mạng không mã hóa. Dùng `https://` nếu endpoint hỗ trợ.
+
+### Review code không tin cậy
+
+Khi chạy `code-review` trên repo của người khác, nội dung diff và code có thể chứa prompt injection. Workflow này chỉ đọc nên không thể sửa file hay chạy lệnh, nhưng output review vẫn có thể bị dẫn dắt; đối chiếu với diff thật trước khi tin kết luận.
 
 ### Dữ liệu công ty
 

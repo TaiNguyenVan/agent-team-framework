@@ -101,8 +101,8 @@ class WorkflowManager:
         return self.get_run_detail(run_id)
 
     def decide_approval(self, run_id: str, approval_id: str, decision: str) -> dict | None:
-        approval = self.store.decide_approval(approval_id, decision)
-        if not approval or approval["run_id"] != run_id:
+        approval = self.store.decide_approval(run_id, approval_id, decision)
+        if not approval:
             return None
         with self._lock:
             self._approval_decisions[approval_id] = decision == "approved"
@@ -152,7 +152,7 @@ class WorkflowManager:
             if self._is_cancelled(run_id):
                 break
         else:
-            self.store.decide_approval(approval_id, "rejected")
+            self.store.decide_approval(run_id, approval_id, "rejected")
             self.store.add_event(
                 run_id,
                 "APPROVAL_TIMEOUT",

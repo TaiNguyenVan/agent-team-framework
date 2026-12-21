@@ -209,15 +209,25 @@ class Store:
             "decided_at": None,
         }
 
-    def decide_approval(self, approval_id: str, decision: str) -> dict | None:
+    def decide_approval(self, run_id: str, approval_id: str, decision: str) -> dict | None:
+        """Decide a pending approval of this run.
+
+        Returns None, and changes nothing, if no pending approval with this
+        id belongs to the run.
+        """
         if decision not in {"approved", "rejected"}:
             raise ValueError("decision must be approved or rejected")
         now = utc_now()
         with self._connection() as conn:
-            conn.execute(
-                "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
-                (decision, now, approval_id),
+            cursor = conn.execute(
+                """
+                UPDATE approvals SET status = ?, decided_at = ?
+                WHERE id = ? AND run_id = ? AND status = 'pending'
+                """,
+                (decision, now, approval_id, run_id),
             )
+            if cursor.rowcount == 0:
+                return None
             row = conn.execute(
                 "SELECT * FROM approvals WHERE id = ?", (approval_id,)
             ).fetchone()

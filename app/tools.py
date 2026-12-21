@@ -176,6 +176,18 @@ class ToolExecutor:
             raise ToolError("Path escapes the configured workspace")
         return candidate
 
+    def _inside_workspace(self, item: Path) -> bool:
+        """True if item, after following symlinks, is inside the workspace.
+
+        rglob() yields symlinks as they are, so a link inside the workspace
+        can point at a file anywhere on disk.
+        """
+        try:
+            real = item.resolve()
+        except OSError:
+            return False
+        return real == self.workspace or self.workspace in real.parents
+
     def _tool_list_files(self, path: str = ".") -> str:
         root = self._resolve(path)
         if not root.exists():
@@ -183,6 +195,8 @@ class ToolExecutor:
         results: list[str] = []
         for item in sorted(root.rglob("*")):
             if any(part in IGNORED_DIRS for part in item.parts):
+                continue
+            if not self._inside_workspace(item):
                 continue
             if item.is_file():
                 results.append(str(item.relative_to(self.workspace)))
@@ -206,6 +220,8 @@ class ToolExecutor:
         for item in files:
             if not item.is_file() or any(part in IGNORED_DIRS for part in item.parts):
                 continue
+            if not self._inside_workspace(item):
+                continue
             try:
                 text = item.read_text(encoding="utf-8", errors="ignore")
             except OSError:
@@ -220,6 +236,11 @@ class ToolExecutor:
 
     def _tool_write_file(self, path: str, content: str) -> str:
         target = self._resolve(path)
+        # Files under .git (hooks, config) can make git run programs later,
+        # outside any approval.
+        # Compared in lower case because Windows paths ignore case.
+        if ".git" in (part.lower() for part in target.relative_to(self.workspace).parts):
+            raise ToolError("Writing inside .git is not allowed")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} characters to {path}"
