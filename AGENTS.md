@@ -23,8 +23,6 @@ py -3 -m unittest tests.test_framework.ToolTests.test_path_traversal_is_blocked
 
 Run from the repo root: the default workspace (`workspace-demo`) and database (`data/agent-team.db`) are relative to the current directory.
 
-Known failure on Windows: `test_mock_workflow_completes_after_approval` errors with `WinError 32` during temp directory cleanup. `Store` uses `with self._connect() as conn`, which commits but does not close the SQLite connection, so `test.db` stays locked.
-
 ## Configuration
 
 Settings come only from environment variables (`app/config.py`); `.env` files are not loaded, and `.env.example` is just a reference. Mock mode is the default unless both `COMPANY_AI_BASE_URL` and `COMPANY_AI_API_KEY` are set (`AI_*` equivalents also work); `AGENT_MOCK` overrides either way. The base URL should normally end in `/v1`; the provider appends `/chat/completions`.
@@ -33,8 +31,9 @@ Settings come only from environment variables (`app/config.py`); `.env` files ar
 
 `server.py` (HTTP) → `WorkflowManager` in `workflow.py` → provider, `ToolExecutor` and `Store`.
 
-- **Run lifecycle:** `POST /api/runs` starts one daemon thread per run, which walks `WORKFLOW` in `agents.py` in order. Each agent receives the task plus every earlier agent's final output, truncated to 6,000 characters each. The output of `qa` becomes the run's `result`, so `qa` must stay in the pipeline.
-- **Team vs. pipeline:** `AGENTS` (with `parent_id`) defines the tree shown in the dashboard; `WORKFLOW` defines what actually runs. Parents do not invoke their subagents. Adding an agent to the pipeline means editing both, and `test_team_structure` asserts the exact tree and agent count.
+- **Run lifecycle:** `POST /api/runs` takes a `workflow` (`feature` by default, `bugfix`, `code-review`) and an optional git `target`, then starts one daemon thread per run, which walks that workflow's `steps` in order. Each agent receives the task, workflow, target, its step's instructions, and every earlier agent's final output, truncated to 6,000 characters each. The output of the workflow's `result_agent` becomes the run's `result`.
+- **Team vs. workflows:** `AGENTS` (with `parent_id`) in `agents.py` defines the tree shown in the dashboard; `WORKFLOWS` in `workflows.py` defines what actually runs. Agents outside the chosen workflow show as `skipped`. Parents do not invoke their subagents. `test_team_structure` asserts the exact tree and agent count; `test_workflows_are_consistent` checks every step's agent and tool exists.
+- **Tool grants:** a step's tools come from `effective_tools()`: the step's `tools` override, else the agent's own; `read_only` workflows drop everything in `APPROVAL_REQUIRED`. `_run_agent` refuses any tool call not granted to the current step.
 - **Tool loop:** `_run_agent` calls the provider until it returns no `tool_calls` or `max_tool_steps` is reached. Tool exceptions are returned to the model as text rather than failing the run; provider errors fail the run.
 - **Approvals:** for tools in `APPROVAL_REQUIRED`, `ToolExecutor.execute` calls back into `WorkflowManager._request_approval`, which blocks the run thread on a `threading.Event` until the HTTP approve endpoint sets it, the run is cancelled, or the approval times out.
 - **State:** runs, events and approvals are in SQLite, but agent statuses, cancel flags and approval waiters exist only in memory. Runs in progress are not recovered after a server restart.
@@ -43,7 +42,9 @@ Settings come only from environment variables (`app/config.py`); `.env` files ar
 ## Extending
 
 - **Provider:** implement `chat(messages, tools) -> ChatResult` and select it in `build_provider`. Messages and `tool_calls` use the OpenAI format internally; translate other APIs inside the provider so `workflow.py` stays unchanged.
-- **Tool:** add a schema to `TOOL_SCHEMAS` and a `_tool_<name>` method whose parameters match it, add it to `APPROVAL_REQUIRED` if it has side effects, then grant it per agent in `agents.py`. Resolve all paths through `_resolve()`, which enforces the workspace boundary.
+- **Tool:** add a schema to `TOOL_SCHEMAS` and a `_tool_<name>` method whose parameters match it, add it to `APPROVAL_REQUIRED` if it has side effects, then grant it per agent in `agents.py` or per step in `workflows.py`. Resolve all paths through `_resolve()`, which enforces the workspace boundary.
+- **Workflow:** add a `WorkflowDefinition` to `WORKFLOWS` in `workflows.py`; its `result_agent` must be one of its steps. The dashboard and `GET /api/workflows` pick it up automatically.
+- **Git tools** (`git_diff`, `git_log`, `git_show`) are read-only and need no approval. They validate refs with `is_valid_git_target` (no leading `-`), pass paths after `--`, disable external diff/textconv/fsmonitor, and refuse to run unless the workspace is the repository root, so git cannot read a parent repository outside the workspace.
 - **Prompts:** build them with `_prompt()`. `MockProvider` identifies the agent from the `[agent:<id>]` tag it adds.
 - **Endpoint:** routes are matched by hand in `server.py`; update `app/openapi.py` and `docs/api.md` to match.
 

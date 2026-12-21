@@ -30,15 +30,15 @@ if __name__ == "__main__":
 ## 3. Luồng code khi tạo run
 
 1. `server.py` nhận `POST /api/runs`.
-2. `WorkflowManager.create_run()` tạo record trong SQLite.
+2. `WorkflowManager.create_run()` kiểm tra `workflow`/`target`, tạo record trong SQLite và đánh dấu agent không thuộc workflow là `skipped`.
 3. Một background thread chạy `_run_workflow()`.
-4. `_run_workflow()` duyệt `WORKFLOW` trong `agents.py`.
-5. `_run_agent()` tạo prompt từ system prompt của agent, task và output trước đó.
+4. `_run_workflow()` duyệt `steps` của workflow đã chọn trong `app/workflows.py`.
+5. `_run_agent()` tạo prompt từ system prompt của agent, task, workflow, target, hướng dẫn của bước và output trước đó. Tool của bước lấy từ `effective_tools()`.
 6. Provider trả text hoặc `tool_calls`.
 7. Nếu có tool call, `ToolExecutor` kiểm tra quyền/sandbox/approval rồi chạy tool.
 8. Tool result được gửi lại cho model.
 9. Output cuối của agent được lưu thành event `AGENT_FINISHED`.
-10. QA là stage cuối; output QA thành `result` của run.
+10. Output của `result_agent` của workflow (hiện đều là QA) thành `result` của run.
 
 ## 4. Thêm hoặc sửa agent
 
@@ -63,13 +63,24 @@ AgentDefinition(
 )
 ```
 
-Sau đó thêm vào `WORKFLOW` nếu muốn agent này chạy trong pipeline:
+Sau đó thêm một bước vào workflow nào cần agent này trong `app/workflows.py`:
 
 ```python
-("security-qa", "Review security risks"),
+WorkflowStep("security-qa", "Review security risks", "Focus on ...", REVIEW_TOOLS),
 ```
 
 Đặt trước `qa` nếu QA cần tổng hợp kết quả của Security QA.
+
+## 4b. Thêm workflow mới
+
+Thêm một `WorkflowDefinition` trong `app/workflows.py` và đưa vào `WORKFLOWS`:
+
+- `steps`: các `WorkflowStep(agent_id, title, instructions, tools)`; `tools=None` dùng tool của agent.
+- `result_agent`: agent có output thành `result` của run; phải nằm trong `steps`.
+- `read_only=True` nếu workflow không được ghi file/chạy lệnh.
+- `requires_target=True` nếu workflow cần một git ref/range.
+
+Dashboard và `GET /api/workflows` tự hiện workflow mới; `test_workflows_are_consistent` kiểm tra agent và tool đều tồn tại.
 
 ## 5. Thêm provider mới
 

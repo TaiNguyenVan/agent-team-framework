@@ -34,6 +34,27 @@ class MockProvider:
         match = re.search(r"\[agent:([a-z0-9-]+)\]", system)
         agent_id = match.group(1) if match else "agent"
         has_tool_result = any(m.get("role") == "tool" for m in messages)
+        tool_names = {t.get("function", {}).get("name") for t in tools or []}
+
+        # In a review, the first agent with git tools reads the diff, so the
+        # mock exercises the git tool path end to end.
+        if agent_id == "analyzer" and "git_diff" in tool_names and not has_tool_result:
+            user = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+            target = re.search(r"# Review target\n(\S+)", user)
+            if target:
+                return ChatResult(
+                    content="I will read the diff of the review target.",
+                    tool_calls=[
+                        {
+                            "id": "mock-call-git-diff",
+                            "type": "function",
+                            "function": {
+                                "name": "git_diff",
+                                "arguments": json.dumps({"target": target.group(1)}),
+                            },
+                        }
+                    ],
+                )
 
         if agent_id == "developer" and tools and not has_tool_result:
             return ChatResult(

@@ -13,6 +13,7 @@ from .config import Settings
 from .dashboard import DASHBOARD_HTML
 from .openapi import OPENAPI
 from .workflow import WorkflowManager
+from .workflows import workflow_list
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
 
@@ -60,6 +61,8 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                     self._send_json({"status": "ok", "version": __version__, **settings.public_dict()})
                 elif path == "/api/agents":
                     self._send_json({"agents": agent_tree()})
+                elif path == "/api/workflows":
+                    self._send_json({"workflows": workflow_list()})
                 elif path == "/api/runs":
                     self._send_json({"runs": manager.list_runs()})
                 elif path == "/openapi.json":
@@ -105,7 +108,11 @@ def make_handler(manager: WorkflowManager, settings: Settings):
             try:
                 body = self._read_json()
                 if path == "/api/runs":
-                    run = manager.create_run(str(body.get("task", "")))
+                    run = manager.create_run(
+                        str(body.get("task", "")),
+                        workflow=str(body.get("workflow") or "") or None,
+                        target=str(body.get("target") or "") or None,
+                    )
                     self._send_json(run, 201)
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/approve", path):
                     approval = manager.decide_approval(

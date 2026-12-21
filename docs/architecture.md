@@ -98,9 +98,31 @@ sequenceDiagram
     API-->>UI: Trạng thái, output, approval
 ```
 
-## 5. Workflow v0.1
+## 5. Workflow
 
-Workflow hiện tại chạy tuần tự theo thứ tự:
+Mỗi run chọn một **workflow** (người dùng chọn trên dashboard hoặc qua trường `workflow` của API, mặc định `feature`). Workflow được định nghĩa trong `app/workflows.py`: danh sách bước (agent + tiêu đề + hướng dẫn riêng cho bước đó + tool được cấp), agent có output thành `result`, cờ `read_only` và `requires_target`. Agent không thuộc workflow hiển thị là `skipped`.
+
+| Workflow | Agent chạy | Đặc điểm |
+|---|---|---|
+| `feature` | Cả 13 agent, thứ tự bên dưới | Như v0.1 |
+| `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Tìm root cause, sửa, thêm regression test |
+| `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Chỉ đọc, cần `target` git (vd. `main...dev`) |
+
+### Code review nhìn cả hệ thống, không chỉ diff
+
+Review chỉ đọc diff thì bỏ sót các lỗi nằm ngoài diff: caller bị đổi hành vi, tính năng liên quan dùng chung dữ liệu, test/doc không còn đúng. Vì vậy workflow `code-review` đi từ diff ra hệ thống rồi mới đánh giá:
+
+1. **Analyzer** — đọc diff (`git_diff`), liệt kê file, hàm, API, schema, config bị đổi và hành vi thay đổi.
+2. **Researcher** — từ code bị đổi, tìm caller/consumer, tính năng liên quan, test, doc, lịch sử gần đây của file (`git_log`).
+3. **Architect** — đánh giá ở mức hệ thống: ranh giới, data flow, hợp đồng với các tính năng liên quan, bảo mật.
+4. **Tech Lead** — đánh giá ở mức code: đúng/sai, edge case, xử lý lỗi, test còn thiếu, có file:line.
+5. **QA** — gộp, bỏ trùng và bỏ nhận định không có bằng chứng, xếp theo mức độ, kết luận APPROVE / REQUEST CHANGES / COMMENT.
+
+Workflow `read_only` bỏ mọi tool cần approval khỏi tất cả các bước; ngoài ra vòng lặp tool chỉ chạy tool đã cấp cho bước hiện tại, dù model yêu cầu tool khác.
+
+### Workflow `feature`
+
+Workflow `feature` chạy tuần tự theo thứ tự:
 
 ```text
 PO

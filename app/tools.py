@@ -75,9 +75,71 @@ TOOL_SCHEMAS: dict[str, dict] = {
             },
         },
     },
+    "git_diff": {
+        "type": "function",
+        "function": {
+            "name": "git_diff",
+            "description": (
+                "Show the diff for a git target in the workspace repository, e.g. 'main...dev', "
+                "'HEAD~1..HEAD' or a single commit. Optionally limit it to one path. Read-only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+                "required": ["target"],
+            },
+        },
+    },
+    "git_log": {
+        "type": "function",
+        "function": {
+            "name": "git_log",
+            "description": (
+                "Show recent commits (hash, date, author, subject, changed files), optionally only "
+                "those touching a path. Read-only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "limit": {"type": "integer", "default": 20},
+                },
+            },
+        },
+    },
+    "git_show": {
+        "type": "function",
+        "function": {
+            "name": "git_show",
+            "description": (
+                "Show one commit with its diff, or a file as it was at a ref when path is given. "
+                "Read-only."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ref": {"type": "string"},
+                    "path": {"type": "string"},
+                },
+                "required": ["ref"],
+            },
+        },
+    },
 }
 
 APPROVAL_REQUIRED = {"write_file", "run_command"}
+
+# A ref or a range such as "main...dev" or "HEAD~1..HEAD". The first
+# character may not be "-", so a target can never be read as a git option.
+GIT_TARGET_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._/~^@{}-]{0,199}")
+GIT_OUTPUT_LIMIT = 20_000
+
+
+def is_valid_git_target(target: str) -> bool:
+    return bool(GIT_TARGET_RE.fullmatch(target))
 IGNORED_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
 
 
@@ -179,3 +241,77 @@ class ToolExecutor:
         )
         output = (completed.stdout + "\n" + completed.stderr).strip()
         return f"exit_code={completed.returncode}\n{output[:20000]}"
+
+    # --- Read-only git tools -------------------------------------------------
+
+    def _git(self, *args: str) -> str:
+        # Fixed argument list, shell=False. Repository config must not be able
+        # to start programs: fsmonitor is disabled here, and diff/show callers
+        # pass --no-ext-diff and --no-textconv.
+        try:
+            completed = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", *args],
+                cwd=self.workspace,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=60,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise ToolError("git is not installed") from exc
+        if completed.returncode != 0:
+            raise ToolError(f"git {args[0]} failed: {completed.stderr.strip()[:2000]}")
+        output = completed.stdout
+        if len(output) > GIT_OUTPUT_LIMIT:
+            output = output[:GIT_OUTPUT_LIMIT] + "\n... truncated"
+        return output or "(no output)"
+
+    def require_git_root(self) -> None:
+        """Refuse git tools unless the workspace itself is the repository root.
+
+        Otherwise git would find a parent repository and show files outside
+        the workspace boundary.
+        """
+        try:
+            top = self._git("rev-parse", "--show-toplevel").strip()
+        except ToolError as exc:
+            raise ToolError("Workspace is not a git repository") from exc
+        if Path(top).resolve() != self.workspace:
+            raise ToolError("Workspace is not the root of a git repository")
+
+    def _git_ref(self, ref: str) -> str:
+        if not is_valid_git_target(ref):
+            raise ToolError(f"Invalid git ref or range: {ref!r}")
+        return ref
+
+    def _git_path(self, path: str | None) -> list[str]:
+        if not path:
+            return []
+        resolved = self._resolve(path)
+        return ["--", resolved.relative_to(self.workspace).as_posix() or "."]
+
+    def _tool_git_diff(self, target: str, path: str | None = None) -> str:
+        self.require_git_root()
+        return self._git(
+            "diff", "--no-ext-diff", "--no-textconv", "--stat", "--patch",
+            self._git_ref(target), *self._git_path(path),
+        )
+
+    def _tool_git_log(self, path: str | None = None, limit: int = 20) -> str:
+        self.require_git_root()
+        limit = max(1, min(int(limit), 100))
+        return self._git(
+            "log", f"--max-count={limit}", "--date=short",
+            "--format=%h %ad %an%n    %s", "--name-status",
+            *self._git_path(path),
+        )
+
+    def _tool_git_show(self, ref: str, path: str | None = None) -> str:
+        self.require_git_root()
+        ref = self._git_ref(ref)
+        if path:
+            relative = self._git_path(path)[1]
+            return self._git("show", "--no-textconv", f"{ref}:{relative}")
+        return self._git("show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", ref)

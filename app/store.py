@@ -4,6 +4,8 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,13 +24,25 @@ class Store:
         self._lock = threading.Lock()
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.database, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        """Open a connection, commit or roll back, then always close it.
+
+        sqlite3.Connection's own context manager only ends the transaction;
+        it does not close the connection, which keeps the database file
+        locked on Windows.
+        """
+        with self._lock:
+            conn = sqlite3.connect(self.database, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                with conn:
+                    yield conn
+            finally:
+                conn.close()
 
     def _init_db(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -37,6 +51,8 @@ class Store:
                     status TEXT NOT NULL,
                     result TEXT,
                     error TEXT,
+                    workflow TEXT NOT NULL DEFAULT 'feature',
+                    target TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -63,14 +79,25 @@ class Store:
                 );
                 """
             )
+            # Databases created before workflows existed lack these columns.
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+            if "workflow" not in columns:
+                conn.execute(
+                    "ALTER TABLE runs ADD COLUMN workflow TEXT NOT NULL DEFAULT 'feature'"
+                )
+            if "target" not in columns:
+                conn.execute("ALTER TABLE runs ADD COLUMN target TEXT")
 
-    def create_run(self, task: str) -> dict:
+    def create_run(self, task: str, workflow: str = "feature", target: str | None = None) -> dict:
         run_id = uuid.uuid4().hex[:12]
         now = utc_now()
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
-                "INSERT INTO runs(id, task, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (run_id, task, "queued", now, now),
+                """
+                INSERT INTO runs(id, task, status, workflow, target, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, task, "queued", workflow, target, now, now),
             )
         return self.get_run(run_id)  # type: ignore[return-value]
 
@@ -96,16 +123,16 @@ class Store:
         fields.append("updated_at = ?")
         values.append(utc_now())
         values.append(run_id)
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(f"UPDATE runs SET {', '.join(fields)} WHERE id = ?", values)
 
     def get_run(self, run_id: str) -> dict | None:
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
     def list_runs(self, limit: int = 50) -> list[dict]:
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
             ).fetchall()
@@ -122,7 +149,7 @@ class Store:
     ) -> dict:
         now = utc_now()
         payload = data or {}
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             cursor = conn.execute(
                 """
                 INSERT INTO events(run_id, type, agent_id, message, data_json, created_at)
@@ -142,7 +169,7 @@ class Store:
         }
 
     def list_events(self, run_id: str, after_id: int = 0) -> list[dict]:
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM events
@@ -163,7 +190,7 @@ class Store:
     ) -> dict:
         approval_id = uuid.uuid4().hex[:12]
         now = utc_now()
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 """
                 INSERT INTO approvals(id, run_id, agent_id, action, payload_json, status, created_at)
@@ -186,7 +213,7 @@ class Store:
         if decision not in {"approved", "rejected"}:
             raise ValueError("decision must be approved or rejected")
         now = utc_now()
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
                 (decision, now, approval_id),
@@ -201,7 +228,7 @@ class Store:
         return item
 
     def list_approvals(self, run_id: str) -> list[dict]:
-        with self._lock, self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM approvals WHERE run_id = ? ORDER BY created_at ASC",
                 (run_id,),
