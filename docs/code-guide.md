@@ -1,0 +1,166 @@
+# Giải thích code và cách mở rộng
+
+## 1. Điểm bắt đầu
+
+`main.py` chỉ gọi `app.server.serve()`.
+
+```python
+from app.server import serve
+
+if __name__ == "__main__":
+    serve()
+```
+
+`serve()` đọc cấu hình, tạo `WorkflowManager`, rồi mở HTTP server.
+
+## 2. Bản đồ module
+
+| File | Trách nhiệm | Khi nào sửa |
+|---|---|---|
+| `app/config.py` | Đọc biến môi trường, mock/company mode | Thêm profile, model, timeout, workspace |
+| `app/agents.py` | Định nghĩa agent, prompt, tool quyền, workflow | Thêm/sửa vai trò hoặc thứ tự stage |
+| `app/provider.py` | Gọi AI | Thêm Claude, gateway đặc biệt, streaming |
+| `app/tools.py` | Tool file/shell và sandbox | Thêm MCP/tool mới, diff/patch |
+| `app/store.py` | SQLite runs/events/approvals | Thêm memory, cost, session, profile |
+| `app/workflow.py` | Điều phối team, approval, cancel | Song song hóa, vòng lặp sửa lỗi |
+| `app/server.py` | HTTP routes, SSE, docs | Thêm endpoint/auth |
+| `app/dashboard.py` | UI tối thiểu | Nối Agent Tree Dashboard đầy đủ |
+| `app/openapi.py` | Mô tả API | Cập nhật khi thêm endpoint |
+
+## 3. Luồng code khi tạo run
+
+1. `server.py` nhận `POST /api/runs`.
+2. `WorkflowManager.create_run()` tạo record trong SQLite.
+3. Một background thread chạy `_run_workflow()`.
+4. `_run_workflow()` duyệt `WORKFLOW` trong `agents.py`.
+5. `_run_agent()` tạo prompt từ system prompt của agent, task và output trước đó.
+6. Provider trả text hoặc `tool_calls`.
+7. Nếu có tool call, `ToolExecutor` kiểm tra quyền/sandbox/approval rồi chạy tool.
+8. Tool result được gửi lại cho model.
+9. Output cuối của agent được lưu thành event `AGENT_FINISHED`.
+10. QA là stage cuối; output QA thành `result` của run.
+
+## 4. Thêm hoặc sửa agent
+
+Sửa `app/agents.py`.
+
+Ví dụ thêm subagent cho QA:
+
+```python
+AgentDefinition(
+    id="security-qa",
+    name="Security QA",
+    parent_id="qa",
+    kind="subagent",
+    mission="Review security risks before release.",
+    responsibilities=("Threat review", "Secret handling", "Permission checks"),
+    system_prompt=_prompt(
+        "security-qa",
+        "Security QA",
+        "Review security risks and report findings by severity.",
+    ),
+    tools=("list_files", "read_file", "search_text"),
+)
+```
+
+Sau đó thêm vào `WORKFLOW` nếu muốn agent này chạy trong pipeline:
+
+```python
+("security-qa", "Review security risks"),
+```
+
+Đặt trước `qa` nếu QA cần tổng hợp kết quả của Security QA.
+
+## 5. Thêm provider mới
+
+Provider cần một method:
+
+```python
+def chat(self, messages, tools=None) -> ChatResult:
+    ...
+```
+
+`ChatResult` gồm:
+
+- `content`: text model trả về
+- `tool_calls`: danh sách tool call theo dạng OpenAI, hoặc `None`
+- `raw`: response gốc nếu cần debug
+
+Khi thêm Claude provider, hãy dịch tool call của Anthropic sang cùng cấu trúc nội bộ để `workflow.py` không phải đổi.
+
+## 6. Thêm tool mới
+
+Trong `app/tools.py`:
+
+1. Thêm schema vào `TOOL_SCHEMAS`.
+2. Thêm method `_tool_<name>()`.
+3. Nếu tool có tác dụng phụ, thêm tên vào `APPROVAL_REQUIRED`.
+4. Cấp tool cho agent phù hợp trong `app/agents.py`.
+5. Viết test cho sandbox/approval/lỗi.
+
+Ví dụ tool chỉ đọc không cần approval. Tool ghi file, chạy lệnh, gọi mạng, gửi message, tạo ticket hoặc thay đổi hệ thống ngoài đều nên cần approval ở giai đoạn đầu.
+
+## 7. Nối MCP
+
+Hướng đề xuất:
+
+- Tạo `app/mcp_client.py` để kết nối MCP server.
+- Chuyển MCP tool schema sang schema nội bộ/OpenAI.
+- Gắn MCP server theo profile và vai trò.
+- MCP tool có tác dụng phụ phải đi qua approval gate.
+- Không cấp mọi MCP tool cho mọi agent; context sẽ phình và model dễ chọn sai tool.
+
+## 8. Nối skill
+
+Skill nên được nạp theo vai trò/stage:
+
+- PO: product discovery, acceptance criteria.
+- Architect: architecture review, threat modeling.
+- Developer: coding standards của project.
+- Tester/QA: test strategy, bug report.
+
+Không nạp toàn bộ skill vào mọi prompt. Chỉ nạp skill liên quan để tiết kiệm context.
+
+## 9. Song song hóa workflow
+
+Hiện tại `_run_workflow()` chạy tuần tự. Khi song song hóa:
+
+- Chỉ chạy song song stage độc lập.
+- Mỗi agent cần context snapshot riêng.
+- Event/store phải thread-safe.
+- Cần giới hạn số request đồng thời tới endpoint công ty.
+- Approval vẫn phải hiển thị rõ agent nào đang chờ.
+
+Ứng viên song song đầu tiên: Researcher, Analyzer, Investigator. Ứng viên thứ hai: Unit, Integration, System Test.
+
+## 10. Thêm vòng lặp sửa lỗi
+
+Luồng tương lai:
+
+```text
+Developer → Tester/QA
+   ↑            |
+   └── fail ────┘
+```
+
+Cần có:
+
+- Điều kiện pass/fail có cấu trúc.
+- Giới hạn số vòng, ví dụ tối đa 3.
+- Lưu defect và bằng chứng qua từng vòng.
+- Dừng khi cùng một lỗi lặp lại không tiến triển.
+
+## 11. Test
+
+Chạy:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Khi sửa code, tối thiểu kiểm tra:
+
+- Team registry không mất quan hệ parent/subagent.
+- Tool không thoát workspace.
+- Tool có tác dụng phụ không chạy khi bị reject.
+- Mock workflow hoàn thành sau approval.

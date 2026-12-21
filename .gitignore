@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+data/
+.env
+*.db
+workspace-demo/AGENT_DEMO_OUTPUT.md

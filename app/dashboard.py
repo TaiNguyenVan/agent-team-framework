@@ -1,0 +1,109 @@
+DASHBOARD_HTML = r'''<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agile Agent Team</title>
+  <style>
+    :root { color-scheme: dark; --bg:#070a0d; --panel:#0b1016; --border:#2b3744; --text:#d7e0ea; --muted:#7d8a99; --green:#62e6a8; --orange:#ff9e64; --purple:#b7a6ff; --red:#ff7b72; }
+    * { box-sizing: border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px; }
+    header { display:flex; gap:16px; align-items:center; padding:10px 14px; border-bottom:1px solid var(--border); background:#0a0e12; }
+    header b { letter-spacing:.04em; } .muted{color:var(--muted)} .green{color:var(--green)} .orange{color:var(--orange)} .purple{color:var(--purple)}
+    main { display:grid; grid-template-columns:300px minmax(0,1fr) 420px; gap:12px; padding:12px; height:calc(100vh - 45px); }
+    section { border:1px solid var(--border); background:var(--panel); padding:12px; overflow:auto; }
+    h2 { font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:var(--muted); margin:0 0 10px; }
+    textarea { width:100%; min-height:110px; background:#070a0d; color:var(--text); border:1px dashed #465362; padding:10px; font:inherit; resize:vertical; }
+    button { background:#0d1218; color:var(--text); border:1px solid #33404d; border-radius:5px; padding:7px 10px; font:inherit; cursor:pointer; }
+    button:hover { border-color:var(--green); } button.primary { color:var(--green); border-color:var(--green); }
+    .agent { border:1px dashed #465362; padding:8px; margin:0 0 8px; }
+    .sub { margin-left:22px; border-style:dotted; }
+    .status { float:right; color:var(--muted); } .running{color:var(--green)} .waiting_approval{color:var(--orange)} .done{color:#8fb8dd}
+    .event { border-bottom:1px solid #1d2731; padding:7px 0; white-space:pre-wrap; word-break:break-word; }
+    .approval { border:1px dashed var(--orange); padding:10px; margin:10px 0; white-space:pre-wrap; word-break:break-word; }
+    @media (max-width:1100px){ main{grid-template-columns:260px minmax(0,1fr);} #right{grid-column:1/-1;} }
+  </style>
+</head>
+<body>
+<header>
+  <b>AGILE AGENT TEAM</b>
+  <span class="purple">PO</span><span>ARCHITECT</span><span class="green">DEVELOPER</span><span>TESTER</span><span class="orange">QA</span>
+  <span id="meta" class="muted" style="margin-left:auto"></span>
+</header>
+<main>
+  <section>
+    <h2>New run</h2>
+    <textarea id="task" placeholder="Nhập yêu cầu công việc...">Tạo một tính năng nhỏ và kiểm chứng bằng test.</textarea>
+    <p><button class="primary" onclick="createRun()">Run agent team</button>
+    <button onclick="cancelRun()">Cancel</button></p>
+    <h2>Run</h2>
+    <div id="runInfo" class="muted">Chưa có run.</div>
+    <div id="approvals"></div>
+  </section>
+  <section>
+    <h2>Agent tree</h2>
+    <div id="tree"></div>
+  </section>
+  <section id="right">
+    <h2>Events / output</h2>
+    <div id="events" class="muted">Events sẽ hiện tại đây.</div>
+  </section>
+</main>
+<script>
+let currentRunId = null;
+let timer = null;
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(path, options={}) {
+  const res = await fetch(path, {headers:{'Content-Type':'application/json'}, ...options});
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+async function loadMeta(){
+  const h = await api('/health');
+  document.getElementById('meta').textContent = `${h.provider_mode} · ${h.model}`;
+  const agents = await api('/api/agents');
+  renderTree(agents.agents, {});
+}
+function agentHtml(a, statuses, sub=false){
+  const st = statuses[a.id] || 'idle';
+  return `<div class="agent ${sub?'sub':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div></div>`;
+}
+function renderTree(tree, statuses){
+  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses) + p.subagents.map(s=>agentHtml(s,statuses,true)).join('')).join('');
+}
+async function createRun(){
+  const task = document.getElementById('task').value;
+  const run = await api('/api/runs', {method:'POST', body:JSON.stringify({task})});
+  currentRunId = run.id;
+  await poll();
+  clearInterval(timer); timer = setInterval(poll, 1200);
+}
+async function cancelRun(){
+  if (!currentRunId) return;
+  await api(`/api/runs/${currentRunId}/cancel`, {method:'POST', body:'{}'});
+  await poll();
+}
+async function decide(approvalId, decision){
+  await api(`/api/runs/${currentRunId}/approve`, {method:'POST', body:JSON.stringify({approval_id:approvalId, decision})});
+  await poll();
+}
+async function poll(){
+  if (!currentRunId) return;
+  const run = await api(`/api/runs/${currentRunId}`);
+  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br>${esc(run.task)}` + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  renderTree(run.agents, run.agent_status || {});
+  const pending = (run.approvals||[]).filter(a=>a.status==='pending');
+  document.getElementById('approvals').innerHTML = pending.map(a=>`
+    <div class="approval"><span class="orange">approval required</span>\n${esc(a.agent_id)} → ${esc(a.action)}\n${esc(JSON.stringify(a.payload,null,2))}
+    <p><button class="primary" onclick="decide('${a.id}','approved')">Approve</button>
+    <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');
+  document.getElementById('events').innerHTML = (run.events||[]).map(e=>`
+    <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');
+  if (['completed','failed','cancelled'].includes(run.status)) clearInterval(timer);
+}
+loadMeta().catch(err => document.getElementById('meta').textContent = err.message);
+</script>
+</body>
+</html>
+'''

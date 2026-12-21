@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Store:
+    """Small SQLite store for runs, events, and approvals."""
+
+    def __init__(self, database: Path):
+        self.database = database
+        self.database.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.database, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS runs (
+                    id TEXT PRIMARY KEY,
+                    task TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result TEXT,
+                    error TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    agent_id TEXT,
+                    message TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS approvals (
+                    id TEXT PRIMARY KEY,
+                    run_id TEXT NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    decided_at TEXT
+                );
+                """
+            )
+
+    def create_run(self, task: str) -> dict:
+        run_id = uuid.uuid4().hex[:12]
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO runs(id, task, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (run_id, task, "queued", now, now),
+            )
+        return self.get_run(run_id)  # type: ignore[return-value]
+
+    def update_run(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+        result: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        fields: list[str] = []
+        values: list[Any] = []
+        if status is not None:
+            fields.append("status = ?")
+            values.append(status)
+        if result is not None:
+            fields.append("result = ?")
+            values.append(result)
+        if error is not None:
+            fields.append("error = ?")
+            values.append(error)
+        fields.append("updated_at = ?")
+        values.append(utc_now())
+        values.append(run_id)
+        with self._lock, self._connect() as conn:
+            conn.execute(f"UPDATE runs SET {', '.join(fields)} WHERE id = ?", values)
+
+    def get_run(self, run_id: str) -> dict | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_runs(self, limit: int = 50) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_event(
+        self,
+        run_id: str,
+        event_type: str,
+        message: str,
+        *,
+        agent_id: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict:
+        now = utc_now()
+        payload = data or {}
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO events(run_id, type, agent_id, message, data_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, event_type, agent_id, message, json.dumps(payload), now),
+            )
+            event_id = cursor.lastrowid
+        return {
+            "id": event_id,
+            "run_id": run_id,
+            "type": event_type,
+            "agent_id": agent_id,
+            "message": message,
+            "data": payload,
+            "created_at": now,
+        }
+
+    def list_events(self, run_id: str, after_id: int = 0) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM events
+                WHERE run_id = ? AND id > ?
+                ORDER BY id ASC
+                """,
+                (run_id, after_id),
+            ).fetchall()
+        events: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json") or "{}")
+            events.append(item)
+        return events
+
+    def create_approval(
+        self, run_id: str, agent_id: str, action: str, payload: dict[str, Any]
+    ) -> dict:
+        approval_id = uuid.uuid4().hex[:12]
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO approvals(id, run_id, agent_id, action, payload_json, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (approval_id, run_id, agent_id, action, json.dumps(payload), "pending", now),
+            )
+        return {
+            "id": approval_id,
+            "run_id": run_id,
+            "agent_id": agent_id,
+            "action": action,
+            "payload": payload,
+            "status": "pending",
+            "created_at": now,
+            "decided_at": None,
+        }
+
+    def decide_approval(self, approval_id: str, decision: str) -> dict | None:
+        if decision not in {"approved", "rejected"}:
+            raise ValueError("decision must be approved or rejected")
+        now = utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE approvals SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+                (decision, now, approval_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json") or "{}")
+        return item
+
+    def list_approvals(self, run_id: str) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM approvals WHERE run_id = ? ORDER BY created_at ASC",
+                (run_id,),
+            ).fetchall()
+        approvals: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item.pop("payload_json") or "{}")
+            approvals.append(item)
+        return approvals

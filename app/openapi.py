@@ -1,0 +1,110 @@
+OPENAPI = {
+    "openapi": "3.1.0",
+    "info": {
+        "title": "Agile Agent Team API",
+        "version": "0.1.0",
+        "description": "Local API for running an agile agent team, observing events, and approving side-effect tools.",
+    },
+    "servers": [{"url": "http://127.0.0.1:8765"}],
+    "paths": {
+        "/health": {
+            "get": {
+                "summary": "Health and safe runtime settings",
+                "responses": {"200": {"description": "Service is running"}},
+            }
+        },
+        "/api/agents": {
+            "get": {
+                "summary": "List primary agents and subagents",
+                "responses": {"200": {"description": "Agent tree"}},
+            }
+        },
+        "/api/runs": {
+            "get": {
+                "summary": "List recent runs",
+                "responses": {"200": {"description": "Run list"}},
+            },
+            "post": {
+                "summary": "Create and start a run",
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["task"],
+                                "properties": {"task": {"type": "string"}},
+                            },
+                            "example": {"task": "Add a health-check feature and test it"},
+                        }
+                    },
+                },
+                "responses": {"201": {"description": "Run created"}},
+            },
+        },
+        "/api/runs/{run_id}": {
+            "get": {
+                "summary": "Get run detail, events, approvals, and agent status",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "Run detail"},
+                    "404": {"description": "Run not found"},
+                },
+            }
+        },
+        "/api/runs/{run_id}/events": {
+            "get": {
+                "summary": "List run events",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}},
+                    {"name": "after_id", "in": "query", "required": False, "schema": {"type": "integer", "default": 0}},
+                ],
+                "responses": {"200": {"description": "Event list"}},
+            }
+        },
+        "/api/runs/{run_id}/stream": {
+            "get": {
+                "summary": "Stream run events as Server-Sent Events",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {"200": {"description": "SSE event stream"}},
+            }
+        },
+        "/api/runs/{run_id}/approve": {
+            "post": {
+                "summary": "Approve or reject a pending tool action",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "required": ["approval_id", "decision"],
+                                "properties": {
+                                    "approval_id": {"type": "string"},
+                                    "decision": {"type": "string", "enum": ["approved", "rejected"]},
+                                },
+                            }
+                        }
+                    },
+                },
+                "responses": {"200": {"description": "Approval decided"}},
+            }
+        },
+        "/api/runs/{run_id}/cancel": {
+            "post": {
+                "summary": "Request run cancellation",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {"200": {"description": "Cancellation requested"}},
+            }
+        },
+    },
+}

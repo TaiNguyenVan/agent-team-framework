@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+import threading
+import time
+from typing import Any
+
+from .agents import AGENT_BY_ID, WORKFLOW, agent_tree
+from .config import Settings
+from .provider import build_provider
+from .store import Store
+from .tools import ToolExecutor
+
+
+class WorkflowManager:
+    """Runs the agile team workflow and owns approvals/cancellation.
+
+    Version 0.1 runs stages sequentially in a background thread. That is a
+    deliberate skeleton choice: it is predictable against one company AI
+    endpoint and easy to debug. Independent stages can be parallelized later.
+    """
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.store = Store(settings.database)
+        self.provider = build_provider(settings)
+        self._cancel_flags: dict[str, threading.Event] = {}
+        self._approval_waiters: dict[str, threading.Event] = {}
+        self._approval_decisions: dict[str, bool] = {}
+        self._agent_status: dict[str, dict[str, str]] = {}
+        self._lock = threading.Lock()
+
+    def create_run(self, task: str) -> dict:
+        task = task.strip()
+        if not task:
+            raise ValueError("task must not be empty")
+        run = self.store.create_run(task)
+        run_id = run["id"]
+        with self._lock:
+            self._cancel_flags[run_id] = threading.Event()
+            self._agent_status[run_id] = {agent_id: "idle" for agent_id in AGENT_BY_ID}
+        thread = threading.Thread(target=self._run_workflow, args=(run_id, task), daemon=True)
+        thread.start()
+        return self.get_run_detail(run_id)  # type: ignore[return-value]
+
+    def get_run_detail(self, run_id: str) -> dict | None:
+        run = self.store.get_run(run_id)
+        if not run:
+            return None
+        run["events"] = self.store.list_events(run_id)
+        run["approvals"] = self.store.list_approvals(run_id)
+        with self._lock:
+            statuses = dict(self._agent_status.get(run_id, {}))
+        run["agent_status"] = statuses
+        run["agents"] = agent_tree()
+        return run
+
+    def list_runs(self) -> list[dict]:
+        return self.store.list_runs()
+
+    def cancel_run(self, run_id: str) -> dict | None:
+        run = self.store.get_run(run_id)
+        if not run:
+            return None
+        with self._lock:
+            flag = self._cancel_flags.get(run_id)
+            if flag:
+                flag.set()
+        self.store.add_event(run_id, "RUN_CANCEL_REQUESTED", "Cancellation requested")
+        return self.get_run_detail(run_id)
+
+    def decide_approval(self, run_id: str, approval_id: str, decision: str) -> dict | None:
+        approval = self.store.decide_approval(approval_id, decision)
+        if not approval or approval["run_id"] != run_id:
+            return None
+        with self._lock:
+            self._approval_decisions[approval_id] = decision == "approved"
+            waiter = self._approval_waiters.get(approval_id)
+            if waiter:
+                waiter.set()
+        self.store.add_event(
+            run_id,
+            "APPROVAL_DECIDED",
+            f"Approval {decision}: {approval['action']}",
+            agent_id=approval["agent_id"],
+            data={"approval_id": approval_id, "decision": decision},
+        )
+        return approval
+
+    def _set_agent_status(self, run_id: str, agent_id: str, status: str) -> None:
+        with self._lock:
+            self._agent_status.setdefault(run_id, {})[agent_id] = status
+
+    def _is_cancelled(self, run_id: str) -> bool:
+        with self._lock:
+            flag = self._cancel_flags.get(run_id)
+            return bool(flag and flag.is_set())
+
+    def _request_approval(
+        self, run_id: str, agent_id: str, action: str, payload: dict[str, Any]
+    ) -> bool:
+        approval = self.store.create_approval(run_id, agent_id, action, payload)
+        approval_id = approval["id"]
+        waiter = threading.Event()
+        with self._lock:
+            self._approval_waiters[approval_id] = waiter
+        self._set_agent_status(run_id, agent_id, "waiting_approval")
+        self.store.update_run(run_id, status="waiting_approval")
+        self.store.add_event(
+            run_id,
+            "APPROVAL_REQUESTED",
+            f"{agent_id} requests approval for {action}",
+            agent_id=agent_id,
+            data={"approval": approval},
+        )
+
+        deadline = time.time() + self.settings.approval_timeout_seconds
+        while time.time() < deadline:
+            if waiter.wait(timeout=0.5):
+                break
+            if self._is_cancelled(run_id):
+                break
+        else:
+            self.store.decide_approval(approval_id, "rejected")
+            self.store.add_event(
+                run_id,
+                "APPROVAL_TIMEOUT",
+                f"Approval timed out for {action}",
+                agent_id=agent_id,
+                data={"approval_id": approval_id},
+            )
+
+        with self._lock:
+            decision = self._approval_decisions.pop(approval_id, False)
+            self._approval_waiters.pop(approval_id, None)
+        self._set_agent_status(run_id, agent_id, "running")
+        if not self._is_cancelled(run_id):
+            self.store.update_run(run_id, status="running")
+        return decision
+
+    def _run_workflow(self, run_id: str, task: str) -> None:
+        context: dict[str, str] = {}
+        try:
+            self.store.update_run(run_id, status="running")
+            self.store.add_event(
+                run_id,
+                "RUN_STARTED",
+                "Agile agent team run started",
+                data={"provider_mode": self.settings.provider_mode, "model": self.settings.model},
+            )
+
+            for agent_id, stage_title in WORKFLOW:
+                if self._is_cancelled(run_id):
+                    raise InterruptedError("Run cancelled by user")
+                output = self._run_agent(run_id, task, context, agent_id, stage_title)
+                context[agent_id] = output
+
+            result = context.get("qa", "")
+            self.store.update_run(run_id, status="completed", result=result)
+            self.store.add_event(run_id, "RUN_FINISHED", "Run completed")
+        except InterruptedError as exc:
+            self.store.update_run(run_id, status="cancelled", error=str(exc))
+            self.store.add_event(run_id, "RUN_CANCELLED", str(exc))
+        except Exception as exc:
+            self.store.update_run(run_id, status="failed", error=str(exc))
+            self.store.add_event(run_id, "RUN_ERROR", str(exc))
+
+    def _run_agent(
+        self,
+        run_id: str,
+        task: str,
+        context: dict[str, str],
+        agent_id: str,
+        stage_title: str,
+    ) -> str:
+        agent = AGENT_BY_ID[agent_id]
+        self._set_agent_status(run_id, agent_id, "running")
+        self.store.add_event(
+            run_id,
+            "AGENT_STARTED",
+            stage_title,
+            agent_id=agent_id,
+            data={"parent_id": agent.parent_id, "kind": agent.kind},
+        )
+
+        prior = "\n\n".join(
+            f"## Output from {previous_id}\n{output[:6000]}"
+            for previous_id, output in context.items()
+        )
+        user_prompt = (
+            f"# User task\n{task}\n\n"
+            f"# Your stage\n{stage_title}\n\n"
+            f"# Prior team outputs\n{prior or '(none yet)'}\n\n"
+            "Produce your handoff for the next stage."
+        )
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": agent.system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+
+        executor = ToolExecutor(
+            self.settings.workspace,
+            approval_callback=lambda aid, action, payload: self._request_approval(
+                run_id, aid, action, payload
+            ),
+        )
+        tool_schemas = executor.schemas_for(agent.tools) if agent.tools else None
+
+        final_content = ""
+        for _step in range(self.settings.max_tool_steps + 1):
+            if self._is_cancelled(run_id):
+                raise InterruptedError("Run cancelled by user")
+            result = self.provider.chat(messages, tools=tool_schemas)
+            if result.content:
+                final_content = result.content
+            if not result.tool_calls:
+                break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": result.content or "",
+                    "tool_calls": result.tool_calls,
+                }
+            )
+            for call in result.tool_calls:
+                function = call.get("function", {})
+                tool_name = function.get("name", "")
+                raw_args = function.get("arguments") or "{}"
+                try:
+                    arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except json.JSONDecodeError:
+                    arguments = {}
+                self.store.add_event(
+                    run_id,
+                    "TOOL_CALL_STARTED",
+                    f"{agent_id} calls {tool_name}",
+                    agent_id=agent_id,
+                    data={"tool": tool_name, "arguments": arguments},
+                )
+                try:
+                    tool_output = executor.execute(agent_id, tool_name, arguments)
+                    event_type = "TOOL_CALL_FINISHED"
+                except Exception as exc:
+                    tool_output = f"Tool error: {exc}"
+                    event_type = "TOOL_CALL_ERROR"
+                self.store.add_event(
+                    run_id,
+                    event_type,
+                    f"{tool_name} finished",
+                    agent_id=agent_id,
+                    data={"tool": tool_name, "output": tool_output[:4000]},
+                )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.get("id", tool_name),
+                        "content": tool_output,
+                    }
+                )
+        else:
+            final_content = final_content or "Stopped after reaching the maximum tool steps."
+
+        self._set_agent_status(run_id, agent_id, "done")
+        self.store.add_event(
+            run_id,
+            "AGENT_FINISHED",
+            f"{agent.name} finished",
+            agent_id=agent_id,
+            data={"output": final_content},
+        )
+        return final_content

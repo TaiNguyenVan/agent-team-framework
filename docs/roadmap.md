@@ -1,0 +1,72 @@
+# Roadmap
+
+## v0.1 — Bộ khung chạy được
+
+Đã có:
+
+- Agile team 5 primary + 8 subagent
+- Workflow tuần tự
+- Mock provider
+- OpenAI-compatible provider
+- Tool file/shell có approval
+- SQLite run/event/approval
+- HTTP API + SSE event stream
+- Dashboard tối thiểu
+- README, architecture, agent team, API, code guide, configuration, security
+- Unit test cơ bản
+
+## v0.2 — Company profile thật
+
+Mục tiêu: dùng hằng ngày ở công ty một cách an toàn.
+
+- Kiểm chứng endpoint DeepSeek: chat, streaming, tool calling, context limit.
+- Thêm cấu hình profile Company rõ ràng.
+- Chặn đọc file secret mặc định.
+- Allowlist lệnh build/test thường dùng.
+- Hiển thị diff trước/sau khi Developer sửa file.
+- Nối MCP công ty từng server một.
+- Nạp skill công ty theo vai trò.
+- Lưu log/session riêng trong môi trường công ty.
+
+Tiêu chí xong: một task nhỏ thật đi hết PO → QA, có diff, test evidence và approval rõ ràng.
+
+## v0.3 — Dashboard và AG-UI
+
+Mục tiêu: thay dashboard tối thiểu bằng Agent Tree Dashboard đã chốt.
+
+- Adapter dịch event nội bộ sang AG-UI.
+- Agent tree có đường nối primary/subagent.
+- Inspector cho từng agent: output, tool call, shared state.
+- Approval card rõ payload và rủi ro.
+- Session tabs, pause/stop/new task.
+- Log/output cuộn trong panel, toàn trang vừa một màn hình desktop.
+
+## v0.4 — Home profile
+
+Mục tiêu: dùng cùng team ở nhà với Claude API key.
+
+- Anthropic/Claude provider.
+- Profile Home tách workspace/log/memory/credential khỏi Company.
+- Chọn profile khi tạo run.
+- Theo dõi token/chi phí ước tính.
+- Không fallback tự động từ Company sang Home hoặc ngược lại.
+
+## v0.5 — Workflow thông minh hơn
+
+- Chạy song song Researcher/Analyzer/Investigator.
+- Chạy song song Unit/Integration/System Test khi độc lập.
+- Vòng lặp Developer sửa lỗi sau test/QA fail, có giới hạn.
+- PO hỏi lại khi yêu cầu mơ hồ.
+- Handoff có JSON schema.
+- Memory theo project.
+- Model routing theo vai trò và độ khó.
+
+## v1.0 — Dùng ổn định
+
+- Authentication nếu mở API ngoài localhost.
+- Audit log đầy đủ.
+- Khôi phục run sau restart.
+- Quản lý session/project/profile.
+- Báo cáo token, thời gian, chi phí và chất lượng.
+- Bộ test tích hợp với provider giả lập tool calling.
+- Đóng gói Windows dễ chạy, ví dụ script khởi động hoặc executable.

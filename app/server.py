@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import json
+import re
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from . import __version__
+from .agents import agent_tree
+from .config import Settings
+from .dashboard import DASHBOARD_HTML
+from .openapi import OPENAPI
+from .workflow import WorkflowManager
+
+DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+
+
+def make_handler(manager: WorkflowManager, settings: Settings):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = f"AgileAgentTeam/{__version__}"
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            # Keep terminal output readable. Enable access logs later if needed.
+            return
+
+        def _send_json(self, payload, status: int = 200) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_text(self, text: str, content_type: str, status: int = 200) -> None:
+            body = text.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8")) if raw else {}
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            query = parse_qs(parsed.query)
+
+            try:
+                if path == "/":
+                    self._send_text(DASHBOARD_HTML, "text/html; charset=utf-8")
+                elif path == "/health":
+                    self._send_json({"status": "ok", "version": __version__, **settings.public_dict()})
+                elif path == "/api/agents":
+                    self._send_json({"agents": agent_tree()})
+                elif path == "/api/runs":
+                    self._send_json({"runs": manager.list_runs()})
+                elif path == "/openapi.json":
+                    self._send_json(OPENAPI)
+                elif path == "/docs":
+                    links = "".join(
+                        f'<li><a href="/docs/{p.name}">{p.name}</a></li>'
+                        for p in sorted(DOCS_DIR.glob("*.md"))
+                    )
+                    self._send_text(
+                        f"<!doctype html><meta charset=utf-8><title>Docs</title>"
+                        f"<h1>Agile Agent Team docs</h1><ul>{links}</ul>"
+                        f'<p><a href="/openapi.json">openapi.json</a></p>',
+                        "text/html; charset=utf-8",
+                    )
+                elif path.startswith("/docs/"):
+                    name = Path(path.removeprefix("/docs/")).name
+                    doc = DOCS_DIR / name
+                    if doc.is_file() and doc.suffix == ".md":
+                        self._send_text(doc.read_text(encoding="utf-8"), "text/markdown; charset=utf-8")
+                    else:
+                        self._send_json({"error": "document not found"}, 404)
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)", path):
+                    run = manager.get_run_detail(match.group(1))
+                    self._send_json(run or {"error": "run not found"}, 200 if run else 404)
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/events", path):
+                    after_id = int((query.get("after_id") or ["0"])[0])
+                    self._send_json(
+                        {"events": manager.store.list_events(match.group(1), after_id=after_id)}
+                    )
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/stream", path):
+                    self._stream_events(match.group(1))
+                else:
+                    self._send_json({"error": "not found"}, 404)
+            except BrokenPipeError:
+                return
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            try:
+                body = self._read_json()
+                if path == "/api/runs":
+                    run = manager.create_run(str(body.get("task", "")))
+                    self._send_json(run, 201)
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/approve", path):
+                    approval = manager.decide_approval(
+                        match.group(1),
+                        str(body.get("approval_id", "")),
+                        str(body.get("decision", "")),
+                    )
+                    self._send_json(
+                        approval or {"error": "approval not found"},
+                        200 if approval else 404,
+                    )
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/cancel", path):
+                    run = manager.cancel_run(match.group(1))
+                    self._send_json(run or {"error": "run not found"}, 200 if run else 404)
+                else:
+                    self._send_json({"error": "not found"}, 404)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, 400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, 500)
+
+        def _stream_events(self, run_id: str) -> None:
+            run = manager.store.get_run(run_id)
+            if not run:
+                self._send_json({"error": "run not found"}, 404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+
+            last_id = 0
+            while True:
+                events = manager.store.list_events(run_id, after_id=last_id)
+                for event in events:
+                    last_id = event["id"]
+                    payload = json.dumps(event, ensure_ascii=False)
+                    self.wfile.write(f"event: {event['type']}\ndata: {payload}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                current = manager.store.get_run(run_id)
+                if current and current["status"] in {"completed", "failed", "cancelled"}:
+                    # One final drain in case events arrived after status change.
+                    events = manager.store.list_events(run_id, after_id=last_id)
+                    if not events:
+                        break
+                    continue
+                time.sleep(0.5)
+
+    return Handler
+
+
+def serve(settings: Settings | None = None) -> None:
+    settings = settings or Settings.from_env()
+    settings.workspace.mkdir(parents=True, exist_ok=True)
+    manager = WorkflowManager(settings)
+    server = ThreadingHTTPServer((settings.host, settings.port), make_handler(manager, settings))
+    print(f"Agile Agent Team {__version__}")
+    print(f"Dashboard: http://{settings.host}:{settings.port}/")
+    print(f"API docs:  http://{settings.host}:{settings.port}/docs")
+    print(f"Provider:  {settings.provider_mode} / model={settings.model}")
+    print(f"Workspace: {settings.workspace.resolve()}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")

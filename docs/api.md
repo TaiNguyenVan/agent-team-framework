@@ -1,0 +1,252 @@
+# API Documentation
+
+Base URL mặc định:
+
+```text
+http://127.0.0.1:8765
+```
+
+API v0.1 chỉ nên dùng local. Chưa có authentication.
+
+## GET /health
+
+Kiểm tra server và cấu hình an toàn để hiển thị. API không trả API key.
+
+```http
+GET /health
+```
+
+Response mẫu:
+
+```json
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "host": "127.0.0.1",
+  "port": 8765,
+  "provider_mode": "mock",
+  "model": "deepseek-coder",
+  "base_url_configured": false,
+  "api_key_configured": false,
+  "workspace": "workspace-demo"
+}
+```
+
+## GET /api/agents
+
+Lấy cây primary agent/subagent.
+
+```json
+{
+  "agents": [
+    {
+      "id": "po",
+      "name": "Product Owner",
+      "parent_id": null,
+      "kind": "primary",
+      "mission": "...",
+      "responsibilities": ["User story"],
+      "tools": [],
+      "subagents": [
+        {
+          "id": "scrum-master",
+          "name": "Scrum Master",
+          "parent_id": "po",
+          "kind": "subagent"
+        }
+      ]
+    }
+  ]
+}
+```
+
+## POST /api/runs
+
+Tạo và bắt đầu một run.
+
+Request:
+
+```json
+{
+  "task": "Thêm tính năng health check và viết test"
+}
+```
+
+Response `201`: run detail, gồm `id`, `status`, `events`, `approvals`, `agent_status`, `agents`.
+
+Lỗi `400` nếu `task` rỗng.
+
+PowerShell:
+
+```powershell
+$body = @{ task = "Thêm tính năng health check" } | ConvertTo-Json
+$run = Invoke-RestMethod -Method Post `
+  -Uri http://127.0.0.1:8765/api/runs `
+  -ContentType "application/json" `
+  -Body $body
+$run.id
+```
+
+## GET /api/runs
+
+Liệt kê tối đa 50 run gần nhất.
+
+```json
+{
+  "runs": [
+    {
+      "id": "abc123",
+      "task": "...",
+      "status": "completed",
+      "result": "...",
+      "error": null,
+      "created_at": "2026-12-14T00:00:00+00:00",
+      "updated_at": "2026-12-14T00:01:00+00:00"
+    }
+  ]
+}
+```
+
+## GET /api/runs/{run_id}
+
+Lấy chi tiết một run.
+
+Các trường chính:
+
+| Trường | Ý nghĩa |
+|---|---|
+| `id` | Mã run |
+| `task` | Yêu cầu ban đầu |
+| `status` | `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled` |
+| `result` | Output QA cuối cùng khi hoàn thành |
+| `error` | Lỗi nếu run thất bại/bị hủy |
+| `events` | Toàn bộ event theo thứ tự |
+| `approvals` | Toàn bộ approval của run |
+| `agent_status` | Trạng thái từng agent trong bộ nhớ |
+| `agents` | Cây agent để dashboard render |
+
+Trả `404` nếu không tìm thấy run.
+
+## GET /api/runs/{run_id}/events
+
+Lấy event, có thể lọc từ một event ID:
+
+```http
+GET /api/runs/{run_id}/events?after_id=10
+```
+
+Response:
+
+```json
+{
+  "events": [
+    {
+      "id": 11,
+      "run_id": "abc123",
+      "type": "AGENT_STARTED",
+      "agent_id": "developer",
+      "message": "Implement the smallest correct increment",
+      "data": {"parent_id": null, "kind": "primary"},
+      "created_at": "2026-12-14T00:00:00+00:00"
+    }
+  ]
+}
+```
+
+## GET /api/runs/{run_id}/stream
+
+Stream event bằng Server-Sent Events.
+
+```http
+GET /api/runs/{run_id}/stream
+Accept: text/event-stream
+```
+
+Mỗi event có dạng:
+
+```text
+event: AGENT_STARTED
+data: {"id":1,"type":"AGENT_STARTED","agent_id":"po"}
+```
+
+Stream kết thúc khi run ở trạng thái `completed`, `failed` hoặc `cancelled` và đã gửi hết event.
+
+## POST /api/runs/{run_id}/approve
+
+Phê duyệt hoặc từ chối một tool action đang chờ.
+
+Request:
+
+```json
+{
+  "approval_id": "approval-id",
+  "decision": "approved"
+}
+```
+
+`decision` chỉ nhận:
+
+- `approved`
+- `rejected`
+
+Response: approval đã quyết định. Trả `404` nếu approval không thuộc run hoặc không tồn tại.
+
+## POST /api/runs/{run_id}/cancel
+
+Yêu cầu hủy run.
+
+```json
+{}
+```
+
+Việc hủy là cooperative: workflow kiểm tra cờ hủy giữa các stage/tool step và trong lúc chờ approval. Một HTTP request tới AI đang chờ response có thể cần tới timeout mới dừng hẳn.
+
+## GET /openapi.json
+
+Trả OpenAPI 3.1 description của API.
+
+## GET /docs
+
+Trang liệt kê tài liệu Markdown local.
+
+## GET /docs/{file}.md
+
+Đọc một file tài liệu trong thư mục `docs/`, ví dụ:
+
+```text
+http://127.0.0.1:8765/docs/architecture.md
+```
+
+## Event types
+
+| Type | Ý nghĩa |
+|---|---|
+| `RUN_STARTED` | Run bắt đầu |
+| `RUN_FINISHED` | Run hoàn thành |
+| `RUN_ERROR` | Run lỗi |
+| `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
+| `RUN_CANCELLED` | Run đã hủy |
+| `AGENT_STARTED` | Agent bắt đầu stage |
+| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff |
+| `TOOL_CALL_STARTED` | Agent gọi tool |
+| `TOOL_CALL_FINISHED` | Tool chạy xong |
+| `TOOL_CALL_ERROR` | Tool lỗi |
+| `APPROVAL_REQUESTED` | Chờ người dùng phê duyệt |
+| `APPROVAL_DECIDED` | Đã approve/reject |
+| `APPROVAL_TIMEOUT` | Approval hết thời gian chờ |
+
+## Lỗi
+
+Lỗi API dùng JSON:
+
+```json
+{
+  "error": "run not found"
+}
+```
+
+Mã trạng thái:
+
+- `400`: request không hợp lệ
+- `404`: không tìm thấy run/approval/document/route
+- `500`: lỗi nội bộ

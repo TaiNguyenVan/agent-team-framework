@@ -1,0 +1,50 @@
+# Bảo mật
+
+## Nguyên tắc mặc định
+
+- Server bind `127.0.0.1`, chỉ máy local truy cập được.
+- API key chỉ lấy từ biến môi trường.
+- API `/health` chỉ báo key đã cấu hình hay chưa, không trả giá trị key.
+- Agent chỉ truy cập file trong `AGENT_WORKSPACE`.
+- Ghi file và chạy lệnh cần approval.
+- Agent lập kế hoạch không có tool sửa code.
+- Researcher/Analyzer/Investigator/QA chỉ đọc.
+- Mock mode là mặc định khi chưa cấu hình endpoint/key.
+
+## Điều hệ thống chưa bảo vệ được
+
+### Chạy lệnh
+
+`run_command` chạy lệnh thật trong workspace sau approval. Approval là lớp bảo vệ chính. Hãy đọc kỹ command trước khi duyệt, đặc biệt lệnh xóa file, cài package, gọi mạng, sửa Git hoặc truy cập đường dẫn tuyệt đối.
+
+Sandbox đường dẫn chỉ áp dụng cho tool file. Một shell command đã được duyệt vẫn có thể truy cập ngoài workspace theo quyền của user Windows. Version sau nên thêm allowlist lệnh test/build và container/VM sandbox.
+
+### Prompt injection
+
+Code, tài liệu, issue, web page hoặc MCP output có thể chứa chỉ dẫn độc hại nhằm dụ agent chạy tool. Approval gate giảm rủi ro nhưng không loại bỏ hoàn toàn. Không duyệt hành động chỉ vì agent nói nó cần thiết; hãy kiểm tra payload.
+
+### API chưa có authentication
+
+Không đặt `AGENT_HOST=0.0.0.0` và không mở cổng ra mạng LAN/internet ở v0.1. Nếu cần truy cập từ máy khác, phải thêm authentication, authorization, HTTPS và audit log trước.
+
+### Dữ liệu công ty
+
+- Không gửi config, key, domain/IP nội bộ hoặc log công ty ra ngoài.
+- Không đồng bộ database/log/workspace công ty sang máy nhà.
+- Chỉ dùng endpoint/key/công cụ theo chính sách công ty.
+- Kiểm tra MCP/skill có gửi dữ liệu ra dịch vụ ngoài hay không.
+
+### Secret trong workspace
+
+Agent có thể đọc file trong workspace nếu vai trò được cấp tool đọc. Không đặt `.env`, key hoặc credential trong workspace demo/project mà agent truy cập, trừ khi đã có cơ chế chặn file nhạy cảm. Version sau nên chặn mặc định `.env`, `*.pem`, `*.key`, credential files và thư mục secret.
+
+## Checklist trước khi dùng project thật
+
+- [ ] Chính sách công ty cho phép công cụ và cách dùng endpoint/key này.
+- [ ] Workspace là repo Git sạch hoặc có bản sao lưu.
+- [ ] Không có secret trong workspace.
+- [ ] Đã test approval approve/reject.
+- [ ] Đã test Developer chỉ sửa file dự kiến.
+- [ ] Đã kiểm tra diff sau run.
+- [ ] Chưa cấp MCP/skill có quyền ghi/xóa khi chưa cần.
+- [ ] Server vẫn bind localhost.
