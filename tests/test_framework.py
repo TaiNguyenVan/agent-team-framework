@@ -1,4 +1,10 @@
+import http.client
+import json
+import os
 import shutil
+import socket
+import threading
+from http.server import ThreadingHTTPServer
 import sqlite3
 import subprocess
 import tempfile
@@ -9,6 +15,7 @@ from unittest import mock
 
 from app.agents import AGENT_BY_ID, agent_tree
 from app.config import Settings
+from app.server import is_loopback_host, make_handler
 from app.store import Store
 from app.tools import APPROVAL_REQUIRED, TOOL_SCHEMAS, ToolError, ToolExecutor
 from app.workflow import WorkflowManager
@@ -78,6 +85,112 @@ class ToolTests(unittest.TestCase):
             )
             self.assertIn("rejected", result)
             self.assertFalse((Path(tmp) / "x.txt").exists())
+
+
+class SecurityTests(unittest.TestCase):
+    def test_search_and_list_skip_symlinks_out_of_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "outside").mkdir()
+            (root / "outside" / "secret.txt").write_text("TOP-SECRET", encoding="utf-8")
+            workspace = root / "ws"
+            workspace.mkdir()
+            (workspace / "ok.txt").write_text("TOP-SECRET is fine here", encoding="utf-8")
+            try:
+                os.symlink(root / "outside" / "secret.txt", workspace / "link.txt")
+            except (OSError, NotImplementedError):
+                self.skipTest("cannot create symlinks here")
+            executor = ToolExecutor(workspace, approval_callback=lambda *_: True)
+            hits = executor.execute("analyzer", "search_text", {"query": "TOP-SECRET"})
+            self.assertIn("ok.txt", hits)
+            self.assertNotIn("link.txt", hits)
+            listing = executor.execute("analyzer", "list_files", {})
+            self.assertNotIn("link.txt", listing)
+            with self.assertRaises(ToolError):
+                executor.execute("analyzer", "read_file", {"path": "link.txt"})
+
+    def test_write_into_git_dir_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(Path(tmp), approval_callback=lambda *_: True)
+            for path in (".git/hooks/pre-commit", ".GIT/config", "sub/.git/hooks/x"):
+                with self.assertRaises(ToolError, msg=path):
+                    executor.execute("developer", "write_file", {"path": path, "content": "x"})
+            self.assertFalse((Path(tmp) / ".git").exists())
+            executor.execute("developer", "write_file", {"path": "notes.git.md", "content": "ok"})
+
+    def test_only_loopback_hosts_are_allowed(self):
+        for host in ("127.0.0.1", "localhost", "::1"):
+            self.assertTrue(is_loopback_host(host), host)
+        for host in ("0.0.0.0", "192.168.1.10", "example.com", ""):
+            self.assertFalse(is_loopback_host(host), host)
+
+
+class ServerTests(unittest.TestCase):
+    """The API must refuse requests that a web page or DNS rebinding can send."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        root = Path(self.tmp.name)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        settings = Settings(
+            mock=True,
+            port=self.port,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+        )
+        self.manager = WorkflowManager(settings)
+        self.server = ThreadingHTTPServer(
+            ("127.0.0.1", self.port), make_handler(self.manager, settings)
+        )
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def request(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        all_headers = {"Host": f"127.0.0.1:{self.port}"}
+        all_headers.update(headers or {})
+        conn.request(method, path, body=body, headers=all_headers)
+        response = conn.getresponse()
+        data = json.loads(response.read() or b"{}")
+        conn.close()
+        return response.status, data
+
+    def test_local_dashboard_requests_work(self):
+        status, _ = self.request("GET", "/api/workflows")
+        self.assertEqual(status, 200)
+        status, run = self.request(
+            "POST", "/api/runs", json.dumps({"task": "t"}),
+            {"Content-Type": "application/json", "Origin": f"http://localhost:{self.port}",
+             "Host": f"localhost:{self.port}"},
+        )
+        self.assertEqual(status, 201, run)
+
+    def test_foreign_host_is_refused(self):
+        # DNS rebinding: the browser sends the attacker's host name.
+        status, _ = self.request("GET", "/api/runs", headers={"Host": f"evil.example:{self.port}"})
+        self.assertEqual(status, 403)
+
+    def test_cross_origin_post_is_refused(self):
+        status, _ = self.request(
+            "POST", "/api/runs", json.dumps({"task": "t"}),
+            {"Content-Type": "application/json", "Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.manager.list_runs(), [])
+
+    def test_non_json_post_is_refused(self):
+        # A plain HTML form or no-cors fetch can only send these types.
+        for content_type in ("text/plain", "application/x-www-form-urlencoded", None):
+            headers = {"Content-Type": content_type} if content_type else {}
+            status, _ = self.request("POST", "/api/runs", json.dumps({"task": "t"}), headers)
+            self.assertEqual(status, 403, content_type)
+        self.assertEqual(self.manager.list_runs(), [])
 
 
 class WorkflowRegistryTests(unittest.TestCase):
@@ -180,7 +293,7 @@ class StoreTests(unittest.TestCase):
                 store.add_event(run["id"], "RUN_STARTED", "started")
                 store.list_events(run["id"])
                 approval = store.create_approval(run["id"], "developer", "write_file", {})
-                store.decide_approval(approval["id"], "approved")
+                store.decide_approval(run["id"], approval["id"], "approved")
                 store.list_approvals(run["id"])
 
             self.assertGreater(len(opened), 0)
@@ -230,6 +343,29 @@ class WorkflowTests(unittest.TestCase):
             database=root / "data" / "test.db",
             approval_timeout_seconds=10,
         )
+
+    def test_approval_with_wrong_run_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = WorkflowManager(self._settings(root, root / "workspace"))
+            first = manager.create_run("first")["id"]
+            second = manager.create_run("second")["id"]
+            deadline = time.time() + 10
+            pending = []
+            while time.time() < deadline and not pending:
+                pending = [
+                    a for a in manager.get_run_detail(second)["approvals"] if a["status"] == "pending"
+                ]
+                time.sleep(0.05)
+            self.assertTrue(pending)
+            self.assertIsNone(manager.decide_approval(first, pending[0]["id"], "rejected"))
+            approvals = manager.get_run_detail(second)["approvals"]
+            self.assertEqual(approvals[0]["status"], "pending")
+            # The right run can still decide it, but only once.
+            self.assertIsNotNone(manager.decide_approval(second, pending[0]["id"], "approved"))
+            self.assertIsNone(manager.decide_approval(second, pending[0]["id"], "rejected"))
+            self.assertEqual(wait_for_run(manager, second)["status"], "completed")
+            wait_for_run(manager, first)
 
     def test_create_run_validates_workflow_and_target(self):
         with tempfile.TemporaryDirectory() as tmp:

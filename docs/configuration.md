@@ -6,7 +6,7 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
-| `AGENT_HOST` | `127.0.0.1` | Địa chỉ server lắng nghe |
+| `AGENT_HOST` | `127.0.0.1` | Địa chỉ server lắng nghe. Chỉ chấp nhận địa chỉ loopback (`127.0.0.1`, `localhost`, `::1`); địa chỉ khác như `0.0.0.0` làm server từ chối khởi động |
 | `AGENT_PORT` | `8765` | Cổng dashboard/API |
 | `AGENT_MOCK` | Tự suy ra | `1` dùng mock, `0` gọi AI thật |
 | `COMPANY_AI_BASE_URL` | Rỗng | Base URL endpoint công ty, ví dụ `http://SERVER:PORT/v1` |

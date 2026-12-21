@@ -50,6 +50,8 @@ Settings come only from environment variables (`app/config.py`); `.env` files ar
 
 ## Constraints
 
-- The API has no authentication, so keep it bound to `127.0.0.1`.
+- The API has no authentication. `serve()` refuses non-loopback `AGENT_HOST`, and `request_rejection()` in `server.py` returns 403 unless `Host` is local, `Origin` (if present) is local, and every POST is `application/json`; this blocks cross-site requests and DNS rebinding. Keep these checks when adding endpoints, and send `Content-Type: application/json` in tests and scripts.
+- File tools skip or refuse symlinks that resolve outside the workspace (`_inside_workspace`, `_resolve`); `write_file` refuses paths under `.git/` (case-insensitive).
+- `Store.decide_approval(run_id, approval_id, decision)` only changes a pending approval of that run; otherwise it returns None and changes nothing.
 - `run_command` runs in the workspace directory but is not otherwise sandboxed; approval is its only safeguard. It uses `shell=False`.
 - Planned Company and Home profiles must never fall back to each other automatically (`docs/roadmap.md`).

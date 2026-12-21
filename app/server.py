@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import time
@@ -16,6 +17,40 @@ from .workflow import WorkflowManager
 from .workflows import workflow_list
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+LOCAL_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
+MAX_BODY_BYTES = 1_000_000
+
+
+def is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def request_rejection(headers, method: str, port: int) -> str | None:
+    """Return why a request must be refused, or None if it may proceed.
+
+    The API has no authentication, so it must only answer the local
+    dashboard. Checking Host defeats DNS rebinding; checking Origin and
+    requiring JSON on POST stop other web pages from sending requests
+    (a cross-site page cannot send application/json without a CORS
+    preflight, which this server never approves).
+    """
+    allowed_hosts = {f"{name}:{port}" for name in LOCAL_HOSTNAMES}
+    host = (headers.get("Host") or "").lower()
+    if host not in allowed_hosts:
+        return "Host header is not a local address"
+    origin = headers.get("Origin")
+    if origin is not None and origin.lower() not in {f"http://{h}" for h in allowed_hosts}:
+        return "Cross-origin requests are not allowed"
+    if method == "POST":
+        content_type = (headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return "POST requests must use Content-Type: application/json"
+    return None
 
 
 def make_handler(manager: WorkflowManager, settings: Settings):
@@ -42,14 +77,25 @@ def make_handler(manager: WorkflowManager, settings: Settings):
             self.end_headers()
             self.wfile.write(body)
 
+        def _reject_if_unsafe(self, method: str) -> bool:
+            reason = request_rejection(self.headers, method, settings.port)
+            if reason:
+                self._send_json({"error": reason}, 403)
+                return True
+            return False
+
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
+            if length > MAX_BODY_BYTES:
+                raise ValueError("request body is too large")
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8")) if raw else {}
 
         def do_GET(self) -> None:  # noqa: N802
+            if self._reject_if_unsafe("GET"):
+                return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             query = parse_qs(parsed.query)
@@ -103,6 +149,8 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_POST(self) -> None:  # noqa: N802
+            if self._reject_if_unsafe("POST"):
+                return
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             try:
@@ -121,7 +169,7 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                         str(body.get("decision", "")),
                     )
                     self._send_json(
-                        approval or {"error": "approval not found"},
+                        approval or {"error": "pending approval not found for this run"},
                         200 if approval else 404,
                     )
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/cancel", path):
@@ -167,6 +215,11 @@ def make_handler(manager: WorkflowManager, settings: Settings):
 
 def serve(settings: Settings | None = None) -> None:
     settings = settings or Settings.from_env()
+    if not is_loopback_host(settings.host):
+        raise SystemExit(
+            f"Refusing to listen on {settings.host!r}: the API has no authentication, "
+            "so AGENT_HOST must be a loopback address such as 127.0.0.1."
+        )
     settings.workspace.mkdir(parents=True, exist_ok=True)
     manager = WorkflowManager(settings)
     server = ThreadingHTTPServer((settings.host, settings.port), make_handler(manager, settings))

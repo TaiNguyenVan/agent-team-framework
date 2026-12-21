@@ -6,7 +6,14 @@ Base URL mặc định:
 http://127.0.0.1:8765
 ```
 
-API v0.1 chỉ nên dùng local. Chưa có authentication.
+API v0.1 chỉ nên dùng local. Chưa có authentication, nên server tự bảo vệ bằng các quy tắc sau (vi phạm thì trả `403`):
+
+- Header `Host` phải là `127.0.0.1:<port>`, `localhost:<port>` hoặc `[::1]:<port>`. Điều này chặn DNS rebinding.
+- Nếu có header `Origin`, nó phải là `http://` cộng với một trong các host trên. Trang web khác không gọi được API.
+- Mọi `POST` phải có `Content-Type: application/json`. Form HTML hoặc `fetch` kiểu no-cors từ trang khác không gửi được kiểu này mà không qua CORS preflight, và server không bao giờ chấp nhận preflight.
+- Body tối đa 1 MB.
+
+Gọi API bằng `curl`/PowerShell trên cùng máy vẫn bình thường, miễn là gửi `Content-Type: application/json` khi `POST`.
 
 ## GET /health
 
@@ -222,7 +229,7 @@ Request:
 - `approved`
 - `rejected`
 
-Response: approval đã quyết định. Trả `404` nếu approval không thuộc run hoặc không tồn tại.
+Response: approval đã quyết định. Trả `404` nếu approval không tồn tại, không thuộc run này, hoặc đã được quyết định trước đó; khi đó không có gì thay đổi.
 
 ## POST /api/runs/{run_id}/cancel
 
@@ -280,6 +287,7 @@ Lỗi API dùng JSON:
 
 Mã trạng thái:
 
-- `400`: request không hợp lệ
+- `400`: request không hợp lệ hoặc body quá 1 MB
+- `403`: request không đến từ local hoặc từ dashboard (Host/Origin sai, `POST` không phải JSON)
 - `404`: không tìm thấy run/approval/document/route
 - `500`: lỗi nội bộ
