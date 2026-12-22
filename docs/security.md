@@ -26,6 +26,10 @@
 
 Sandbox đường dẫn chỉ áp dụng cho tool file. Một shell command đã được duyệt vẫn có thể truy cập ngoài workspace theo quyền của user Windows, kể cả đọc file secret mà tool file chặn. Version sau nên thêm allowlist lệnh test/build và container/VM sandbox.
 
+Sau khi server chết, Resume không tự chạy lại một `run_command` đã duyệt mà chưa ghi được kết quả, vì lệnh có thể đã chạy một phần hoặc toàn bộ. Approval mới hiện `resume_note`; chỉ duyệt nếu chạy lại lệnh đó là an toàn.
+
+Snapshot workspace lưu nội dung file vào object của git repo trong workspace, dưới `refs/agent-team/`. File secret (`.env`, key...) và file trong `.gitignore` không được lưu. Đừng `git push --mirror` repo này nếu không muốn đẩy cả các snapshot đó.
+
 Lệnh không nhận các biến môi trường có tên bắt đầu bằng `AI_` hoặc `COMPANY_AI_`, kết thúc bằng `_KEY`, hoặc chứa `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `APIKEY`, `API_KEY`. Các biến khác như `PATH` vẫn được giữ. Secret có tên khác vẫn lọt qua, nên đừng để secret trong biến môi trường của server nếu không cần.
 
 ### Prompt injection

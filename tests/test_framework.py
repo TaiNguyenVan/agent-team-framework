@@ -1523,5 +1523,480 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual(defaults.stuck_after_seconds, 90)
 
 
+class SimulatedCrash(BaseException):
+    """Stands in for the server process dying: nothing in the run catches it."""
+
+
+def tool_call(call_id, name, arguments):
+    return {"id": call_id, "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+class ScriptedDeveloper:
+    """Mock team whose developer writes a file, runs a command, then answers.
+
+    The developer's turn is the number of assistant messages it has seen, so
+    the script does not depend on how many calls a replay skipped.
+    ``crash_on_turn`` makes that developer turn crash once.
+    """
+
+    def __init__(self, crash_on_turn=None, path="out.txt", content="hello\n"):
+        from app.provider import MockProvider
+
+        self.mock = MockProvider()
+        self.calls: dict[str, int] = {}
+        self.developer_turns: list[int] = []
+        self.crash_on_turn = crash_on_turn
+        self.path = path
+        self.content = content
+
+    def chat(self, messages, tools=None, on_activity=None):
+        from app.provider import ChatResult
+
+        agent = agent_of(messages)
+        self.calls[agent] = self.calls.get(agent, 0) + 1
+        if agent != "developer":
+            return self.mock.chat(messages, tools, on_activity)
+        turn = sum(1 for m in messages if m.get("role") == "assistant")
+        self.developer_turns.append(turn)
+        if turn == self.crash_on_turn:
+            self.crash_on_turn = None
+            raise SimulatedCrash()
+        if turn == 0:
+            return ChatResult(content="Writing the file.", tool_calls=[
+                tool_call("c1", "write_file", {"path": self.path, "content": self.content})])
+        if turn == 1:
+            return ChatResult(content="Running the tests.", tool_calls=[
+                tool_call("c2", "run_command", {"command": "echo tests"})])
+        return ChatResult(content="## Developer handoff\n\nDone.")
+
+
+class CrashTestCase(unittest.TestCase):
+    """Runs a workflow until a simulated crash, then 'restarts' the server."""
+
+    def setUp(self):
+        hook = mock.patch.object(threading, "excepthook", lambda args: None)
+        hook.start()
+        self.addCleanup(hook.stop)
+
+    def _settings(self, root: Path, **extra) -> Settings:
+        settings = dict(
+            mock=True,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+            approval_timeout_seconds=10,
+            retry_base_delay_seconds=0,
+        )
+        settings.update(extra)
+        return Settings(**settings)
+
+    def _run_until_crash(self, settings, provider, workflow="bugfix"):
+        manager = WorkflowManager(settings)
+        manager.provider = provider
+        run = manager.create_run("Fix the crash", workflow=workflow)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            detail = manager.get_run_detail(run["id"])
+            for approval in detail["approvals"]:
+                if approval["status"] == "pending":
+                    manager.decide_approval(run["id"], approval["id"], "approved")
+            with manager._lock:
+                if run["id"] not in manager._active:
+                    break
+            time.sleep(0.02)
+        detail = manager.get_run_detail(run["id"])
+        # The thread died: the database still says the run is in progress.
+        self.assertIn(detail["status"], {"running", "waiting_approval"})
+        return run["id"]
+
+    def _restart(self, settings, provider):
+        manager = WorkflowManager(settings)
+        manager.provider = provider
+        return manager
+
+
+class StepJournalTests(CrashTestCase):
+    def test_journal_is_written_during_a_step_and_cleared_with_its_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if any(a["status"] == "pending" for a in manager.get_run_detail(run["id"])["approvals"]):
+                    break
+                time.sleep(0.02)
+            kinds = [e["kind"] for e in manager.store.list_journal(run["id"])]
+            self.assertEqual(kinds, ["step_started", "model_result", "tool_started", "approval_requested"])
+            self.assertEqual({e["agent_id"] for e in manager.store.list_journal(run["id"])}, {"developer"})
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            self.assertEqual(manager.store.list_journal(run["id"]), [])
+
+    def test_database_uses_wal_with_full_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "test.db")
+            with store._connection() as conn:
+                self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                self.assertEqual(conn.execute("PRAGMA synchronous").fetchone()[0], 2)
+
+    def test_crash_after_tool_results_reuses_them_without_asking_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="tests passed") as command:
+                run_id = self._run_until_crash(settings, ScriptedDeveloper(crash_on_turn=2))
+                self.assertEqual(command.call_count, 1)
+                provider = ScriptedDeveloper()
+                manager = self._restart(settings, provider)
+                detail = manager.get_run_detail(run_id)
+                self.assertEqual(detail["status"], "interrupted")
+                self.assertEqual(detail["resume_from"], "developer")
+                self.assertEqual(detail["journal"]["counts"]["model_result"], 2)
+                self.assertEqual(detail["journal"]["counts"]["tool_result"], 2)
+                approvals_before = len(detail["approvals"])
+                self.assertEqual(approvals_before, 2)
+
+                manager.resume_run(run_id)
+                detail = wait_for_run(manager, run_id, approve=False)
+                self.assertEqual(detail["status"], "completed", detail.get("error"))
+                # The command did not run again and nothing was asked again.
+                self.assertEqual(command.call_count, 1)
+            self.assertEqual(len(detail["approvals"]), approvals_before)
+            # Only the missing third model call was made.
+            self.assertEqual(provider.developer_turns, [2])
+            self.assertNotIn("investigator", provider.calls)
+            replayed = [e for e in detail["events"] if e["type"] == "TOOL_CALL_REPLAYED"]
+            self.assertEqual([e["data"]["tool"] for e in replayed], ["write_file", "run_command"])
+            self.assertEqual(replayed[1]["data"]["output"], "tests passed")
+            step_replay = [e for e in detail["events"] if e["type"] == "STEP_REPLAY"][0]
+            self.assertEqual(step_replay["data"]["model_calls"], 2)
+            self.assertEqual((settings.workspace / "out.txt").read_text(encoding="utf-8"), "hello\n")
+            # The developer's checkpoint keeps both approvals.
+            developer = next(cp for cp in manager.store.list_checkpoints(run_id)
+                             if cp["agent_id"] == "developer")
+            self.assertEqual(len(developer["approvals"]), 2)
+            # Tokens of the replayed calls are counted once.
+            self.assertEqual(detail["token_usage"]["agents"]["developer"]["model_calls"], 3)
+            self.assertEqual(manager.store.list_journal(run_id), [])
+
+    def test_command_cut_off_by_a_crash_is_asked_again_not_rerun_silently(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            outcomes = [SimulatedCrash(), "tests passed"]
+
+            def run_command(command):
+                outcome = outcomes.pop(0)
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+
+            with mock.patch.object(ToolExecutor, "_tool_run_command", side_effect=run_command) as command:
+                run_id = self._run_until_crash(settings, ScriptedDeveloper())
+                provider = ScriptedDeveloper()
+                manager = self._restart(settings, provider)
+                manager.resume_run(run_id)
+                deadline = time.time() + 10
+                pending = []
+                while time.time() < deadline and not pending:
+                    pending = [a for a in manager.get_run_detail(run_id)["approvals"]
+                               if a["status"] == "pending"]
+                    time.sleep(0.02)
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0]["action"], "run_command")
+                self.assertIn("may already have run", pending[0]["payload"]["resume_note"])
+                self.assertEqual(pending[0]["payload"]["command"], "echo tests")
+                detail = wait_for_run(manager, run_id)
+                self.assertEqual(detail["status"], "completed", detail.get("error"))
+                self.assertEqual(command.call_count, 2)
+            # write_file was not asked for or run again: its result was saved.
+            self.assertEqual([a["action"] for a in detail["approvals"]],
+                             ["write_file", "run_command", "run_command"])
+            self.assertEqual(provider.developer_turns, [2])
+
+    def test_write_cut_off_by_a_crash_reruns_with_its_earlier_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            real_write = ToolExecutor._tool_write_file
+            state = {"crashed": False}
+
+            def write_file(executor, path, content):
+                if not state["crashed"]:
+                    state["crashed"] = True
+                    raise SimulatedCrash()
+                return real_write(executor, path, content)
+
+            with mock.patch.object(ToolExecutor, "_tool_write_file", autospec=True, side_effect=write_file), \
+                    mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                run_id = self._run_until_crash(settings, ScriptedDeveloper())
+                manager = self._restart(settings, ScriptedDeveloper())
+                manager.resume_run(run_id)
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual([a["action"] for a in detail["approvals"]], ["write_file", "run_command"])
+            reused = [e for e in detail["events"] if e["type"] == "APPROVAL_REUSED"]
+            self.assertEqual([e["data"]["action"] for e in reused], ["write_file"])
+            self.assertEqual((settings.workspace / "out.txt").read_text(encoding="utf-8"), "hello\n")
+
+    def test_approval_decided_just_before_a_crash_counts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            store = Store(settings.database)
+            run_id = store.create_run("Fix the crash", "bugfix")["id"]
+            store.update_run(run_id, status="running")
+            for index, agent_id in enumerate(["investigator", "analyzer"]):
+                store.save_checkpoint(run_id, index, agent_id, f"{agent_id} said", token_usage.empty_usage(), [])
+            # Start the developer step so its journal gets the real starting
+            # fingerprint, crashing at its first model call.
+            manager = WorkflowManager(settings)
+            provider = ScriptedDeveloper(crash_on_turn=0)
+            manager.provider = provider
+            with self.assertRaises(SimulatedCrash):
+                manager._run_agent(run_id, "Fix the crash",
+                                   {"investigator": "investigator said", "analyzer": "analyzer said"},
+                                   WORKFLOWS["bugfix"], WORKFLOWS["bugfix"].steps[2], None, step_index=2)
+            # Journal by hand: the model asked for write_file and an approval
+            # was granted, but the crash came before "approval_decided".
+            store.append_journal(run_id, 2, "developer", "model_result", {
+                "turn": 0, "content": "Writing the file.", "usage": token_usage.empty_usage(),
+                "tool_calls": [tool_call("c1", "write_file", {"path": "out.txt", "content": "hi\n"})]})
+            store.append_journal(run_id, 2, "developer", "tool_started",
+                                 {"turn": 0, "index": 0, "tool": "write_file", "arguments": {}})
+            approval = store.create_approval(run_id, "developer", "write_file", {"path": "out.txt"})
+            store.append_journal(run_id, 2, "developer", "approval_requested",
+                                 {"turn": 0, "index": 0, "approval_id": approval["id"]})
+            store.decide_approval(run_id, approval["id"], "approved")
+
+            manager = self._restart(settings, ScriptedDeveloper())
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                manager.resume_run(run_id)
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual([a["action"] for a in detail["approvals"]], ["write_file", "run_command"])
+            self.assertEqual((settings.workspace / "out.txt").read_text(encoding="utf-8"), "hi\n")
+
+    def test_journal_from_a_changed_prompt_is_discarded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                run_id = self._run_until_crash(settings, ScriptedDeveloper(crash_on_turn=2))
+                with Store(settings.database)._connection() as conn:
+                    conn.execute("UPDATE step_journal SET data_json = '{\"fingerprint\": \"old\"}' "
+                                 "WHERE kind = 'step_started'")
+                provider = ScriptedDeveloper()
+                manager = self._restart(settings, provider)
+                manager.resume_run(run_id)
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(provider.developer_turns, [0, 1, 2])
+            self.assertTrue(any(e["type"] == "STEP_JOURNAL_DISCARDED" for e in detail["events"]))
+
+    def test_cancel_during_approval_is_asked_again_after_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                if any(a["status"] == "pending" for a in manager.get_run_detail(run["id"])["approvals"]):
+                    break
+                time.sleep(0.02)
+            manager.cancel_run(run["id"])
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "cancelled")
+            kinds = [e["kind"] for e in manager.store.list_journal(run["id"])]
+            self.assertNotIn("tool_result", kinds)
+            manager.resume_run(run["id"])
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(len(detail["approvals"]), 2)
+            self.assertTrue((Path(tmp) / "workspace" / "AGENT_DEMO_OUTPUT.md").exists())
+
+
+def git_out(root: Path, *args) -> str:
+    return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
+                          text=True).stdout
+
+
+@unittest.skipUnless(HAS_GIT, "git is not installed")
+class WorkspaceSnapshotTests(CrashTestCase):
+    def _git_workspace(self, root: Path) -> Path:
+        workspace = root / "workspace"
+        make_git_repo(workspace)
+        return workspace
+
+    def test_snapshot_after_each_step_leaves_branch_index_and_files_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = self._git_workspace(root)
+            (workspace / "notes.txt").write_text("my notes\n", encoding="utf-8")
+            (workspace / "greet.py").write_text("# edited, not staged\n", encoding="utf-8")
+            (workspace / ".env").write_text("AI_API_KEY=secret\n", encoding="utf-8")
+            head = git_out(workspace, "rev-parse", "HEAD")
+            branch = git_out(workspace, "symbolic-ref", "HEAD")
+            staged = git_out(workspace, "ls-files", "-s")
+            status = git_out(workspace, "status", "--porcelain")
+
+            manager = WorkflowManager(self._settings(root))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual([s["step_index"] for s in detail["snapshots"]], [-1, 0, 1, 2, 3, 4])
+
+            self.assertEqual(git_out(workspace, "rev-parse", "HEAD"), head)
+            self.assertEqual(git_out(workspace, "symbolic-ref", "HEAD"), branch)
+            self.assertEqual(git_out(workspace, "ls-files", "-s"), staged)
+            # Only the developer's new file shows; nothing was staged or reset.
+            self.assertEqual(sorted(git_out(workspace, "status", "--porcelain").splitlines()),
+                             sorted(status.splitlines() + ["?? AGENT_DEMO_OUTPUT.md"]))
+            self.assertNotIn("refs/agent-team", git_out(workspace, "branch", "-a"))
+
+            ref = git_out(workspace, "rev-parse", f"refs/agent-team/runs/{run['id']}").strip()
+            self.assertEqual(ref, detail["snapshots"][-1]["commit_sha"])
+            before = git_out(workspace, "ls-tree", "-r", "--name-only", detail["snapshots"][0]["commit_sha"])
+            after = git_out(workspace, "ls-tree", "-r", "--name-only", ref)
+            self.assertNotIn("AGENT_DEMO_OUTPUT.md", before)
+            self.assertIn("AGENT_DEMO_OUTPUT.md", after)
+            self.assertIn("notes.txt", before)
+            self.assertNotIn(".env", before + after)
+            self.assertEqual(
+                git_out(workspace, "show", f"{detail['snapshots'][0]['commit_sha']}:greet.py"),
+                "# edited, not staged\n",
+            )
+
+    def test_resume_can_restore_the_last_clean_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = self._git_workspace(root)
+            original = (workspace / "greet.py").read_text(encoding="utf-8")
+            settings = self._settings(root)
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                # The developer overwrites greet.py, then the server dies.
+                run_id = self._run_until_crash(
+                    settings, ScriptedDeveloper(crash_on_turn=1, path="greet.py", content="broken\n"))
+                self.assertEqual((workspace / "greet.py").read_text(encoding="utf-8"), "broken\n")
+                (workspace / "stray" / "deep").mkdir(parents=True)
+                (workspace / "stray" / "deep" / "half.txt").write_text("half\n", encoding="utf-8")
+                (workspace / ".env").write_text("KEEP=1\n", encoding="utf-8")
+
+                manager = self._restart(settings, ScriptedDeveloper(path="greet.py", content="fixed\n"))
+                detail = manager.get_run_detail(run_id)
+                self.assertEqual(detail["restore_point"]["agent_id"], "analyzer")
+                manager.resume_run(run_id, restore_workspace=True)
+                # Restored before the developer runs again.
+                self.assertEqual((workspace / "greet.py").read_text(encoding="utf-8"), original)
+                self.assertFalse((workspace / "stray").exists())
+                self.assertEqual((workspace / ".env").read_text(encoding="utf-8"), "KEEP=1\n")
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual((workspace / "greet.py").read_text(encoding="utf-8"), "fixed\n")
+            restored = [e for e in detail["events"] if e["type"] == "WORKSPACE_RESTORED"][0]["data"]
+            self.assertEqual(restored["restored"], 1)
+            self.assertEqual(restored["deleted"], 1)
+            # The state before the restore was kept, so nothing is lost.
+            self.assertEqual(git_out(workspace, "show", f"{restored['before_restore']}:greet.py"), "broken\n")
+            # The step started over: its journal was dropped with the restore.
+            self.assertEqual(manager.provider.developer_turns, [0, 1, 2])
+
+    def test_non_git_workspace_skips_snapshots(self):
+        from app.workflow import RunNotResumable
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                run_id = self._run_until_crash(settings, ScriptedDeveloper(crash_on_turn=2))
+                manager = self._restart(settings, ScriptedDeveloper())
+                detail = manager.get_run_detail(run_id)
+                self.assertEqual(detail["snapshots"], [])
+                self.assertIsNone(detail["restore_point"])
+                self.assertTrue(any(e["type"] == "WORKSPACE_SNAPSHOT_SKIPPED" for e in detail["events"]))
+                with self.assertRaises(RunNotResumable):
+                    manager.resume_run(run_id, restore_workspace=True)
+                manager.resume_run(run_id)
+                self.assertEqual(wait_for_run(manager, run_id)["status"], "completed")
+
+    def test_snapshots_can_be_turned_off(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = self._git_workspace(root)
+            manager = WorkflowManager(self._settings(root, snapshots=False))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["snapshots"], [])
+            self.assertFalse(any(e["type"].startswith("WORKSPACE_") for e in detail["events"]))
+            self.assertEqual(git_out(workspace, "for-each-ref", "refs/agent-team"), "")
+
+
+class AutoResumeTests(CrashTestCase):
+    def test_interrupted_runs_resume_on_startup_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), auto_resume=True)
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                run_id = self._run_until_crash(settings, ScriptedDeveloper(crash_on_turn=2))
+                manager = self._restart(settings, ScriptedDeveloper())
+                self.assertEqual(manager.interrupted_on_start, [run_id])
+                self.assertEqual(manager.resume_interrupted_runs(), [run_id])
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            resumed = [e for e in detail["events"] if e["type"] == "RUN_RESUMED"][0]
+            self.assertTrue(resumed["data"]["auto"])
+            self.assertFalse(resumed["data"]["restored_workspace"])
+
+    def test_auto_resume_stops_after_the_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), auto_resume=True, auto_resume_max=1)
+            store = Store(settings.database)
+            run_id = store.create_run("Fix the crash", "bugfix")["id"]
+            store.update_run(run_id, status="running")
+            store.add_event(run_id, "RUN_RESUMED", "resumed", data={"auto": True})
+            manager = WorkflowManager(settings)
+            self.assertEqual(manager.resume_interrupted_runs(), [])
+            detail = manager.get_run_detail(run_id)
+            self.assertEqual(detail["status"], "interrupted")
+            self.assertTrue(detail["resumable"])
+            skipped = [e for e in detail["events"] if e["type"] == "AUTO_RESUME_SKIPPED"]
+            self.assertEqual(len(skipped), 1)
+
+    def test_settings_are_read_from_environment(self):
+        env = {"AGENT_AUTO_RESUME": "1", "AGENT_AUTO_RESUME_MAX": "5", "AGENT_SNAPSHOTS": "0"}
+        with mock.patch.dict(os.environ, env):
+            settings = Settings.from_env()
+        self.assertTrue(settings.auto_resume)
+        self.assertEqual(settings.auto_resume_max, 5)
+        self.assertFalse(settings.snapshots)
+        defaults = Settings()
+        self.assertFalse(defaults.auto_resume)
+        self.assertTrue(defaults.snapshots)
+
+    def test_resume_endpoint_checks_restore_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            settings = self._settings(root, port=port)
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="ok"):
+                run_id = self._run_until_crash(settings, ScriptedDeveloper(crash_on_turn=2))
+                manager = self._restart(settings, ScriptedDeveloper())
+                server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(manager, settings))
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    def post(body):
+                        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                        conn.request("POST", f"/api/runs/{run_id}/resume", body=json.dumps(body),
+                                     headers={"Host": f"127.0.0.1:{port}",
+                                              "Content-Type": "application/json"})
+                        response = conn.getresponse()
+                        response.read()
+                        conn.close()
+                        return response.status
+
+                    self.assertEqual(post({"restore_workspace": "yes"}), 400)
+                    # No snapshot: the workspace is not a git repository.
+                    self.assertEqual(post({"restore_workspace": True}), 409)
+                    self.assertEqual(post({"restore_workspace": False}), 200)
+                    self.assertEqual(wait_for_run(manager, run_id)["status"], "completed")
+                finally:
+                    server.shutdown()
+                    server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

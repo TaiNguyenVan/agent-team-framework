@@ -159,9 +159,12 @@ async function createRun(){
   await poll();
   await loadRuns();
 }
+let restoreWorkspace = false;
 async function resumeRun(){
   if (!currentRunId) return;
-  try { await api(`/api/runs/${currentRunId}/resume`, {method:'POST', body:'{}'}); }
+  const body = JSON.stringify({restore_workspace: restoreWorkspace});
+  restoreWorkspace = false;
+  try { await api(`/api/runs/${currentRunId}/resume`, {method:'POST', body}); }
   catch (err) { document.getElementById('resumeBox').innerHTML = `<span style="color:var(--red)">${esc(err.message)}</span>`; return; }
   await poll();
   await loadRuns();
@@ -185,12 +188,20 @@ async function poll(){
   const stuck = Object.entries(activity).filter(([,a])=>a.stuck).map(([id])=>id);
   if (stuck.length) document.getElementById('runInfo').innerHTML += `<br><span style="color:var(--red)">Có thể bị treo: ${esc(stuck.join(', '))}</span>`;
   const done = (run.checkpoints||[]).length;
+  const counts = (run.journal && run.journal.counts) || {};
+  const saved = counts.model_result
+    ? `<br><span class="muted">Bước ${esc(run.resume_from)} chạy tiếp từ chỗ dừng: ${counts.model_result} lần gọi model và ${counts.tool_result||0} kết quả tool đã lưu được dùng lại.</span>`
+    : '';
+  const point = run.restore_point;
+  const restore = point
+    ? `<br><label><input type="checkbox" ${restoreWorkspace?'checked':''} onchange="restoreWorkspace=this.checked"> Khôi phục workspace về snapshot ${point.step_index < 0 ? 'trước khi run bắt đầu' : 'sau bước ' + esc(point.agent_id)} rồi chạy lại bước ${esc(run.resume_from)} từ đầu</label><br><span class="muted">Trạng thái hiện tại được snapshot trước, nên không mất gì.</span>`
+    : '';
   document.getElementById('resumeBox').innerHTML = run.resumable
-    ? `<p><button class="primary" onclick="resumeRun()">Resume từ ${esc(run.resume_from)}</button><br><span class="muted">${done} bước đã xong sẽ được giữ lại, không chạy lại.</span></p>`
+    ? `<p><button class="primary" onclick="resumeRun()">Resume từ ${esc(run.resume_from)}</button><br><span class="muted">${done} bước đã xong sẽ được giữ lại, không chạy lại.</span>${saved}${restore}</p>`
     : '';
   const pending = (run.approvals||[]).filter(a=>a.status==='pending');
   document.getElementById('approvals').innerHTML = pending.map(a=>`
-    <div class="approval"><span class="orange">approval required</span>\n${esc(a.agent_id)} → ${esc(a.action)}\n${esc(JSON.stringify(a.payload,null,2))}
+    <div class="approval"><span class="orange">approval required</span>\n${a.payload&&a.payload.resume_note?`<span style="color:var(--red)">${esc(a.payload.resume_note)}</span>\n`:''}${esc(a.agent_id)} → ${esc(a.action)}\n${esc(JSON.stringify(a.payload,null,2))}
     <p><button class="primary" onclick="decide('${a.id}','approved')">Approve</button>
     <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');
   document.getElementById('events').innerHTML = (run.events||[]).map(e=>`

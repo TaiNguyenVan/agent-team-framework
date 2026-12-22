@@ -22,8 +22,9 @@ Mục tiêu của version này là một hệ **chạy được ngay**, dễ đ�
 - Provider tương thích OpenAI (`/v1/chat/completions`) để nối với bất kỳ endpoint nào hỗ trợ chuẩn này
 - Tool đọc, tìm, ghi file và chạy lệnh trong một workspace giới hạn; ghi file và chạy lệnh phải được phê duyệt
 - Tool git chỉ đọc (`git_diff`, `git_log`, `git_show`) cho workflow review
-- SQLite lưu run, event, approval và checkpoint sau mỗi agent
-- Retry có giãn cách khi gọi model lỗi tạm thời; run lỗi, bị hủy hoặc bị ngắt do restart server có thể Resume từ bước chưa xong, giữ nguyên các bước đã duyệt
+- SQLite (WAL, ghi bền) lưu run, event, approval, checkpoint sau mỗi agent và nhật ký của bước đang chạy
+- Retry có giãn cách khi gọi model lỗi tạm thời; run lỗi, bị hủy hoặc bị ngắt do server chết có thể Resume, chạy tiếp từ giữa bước dở mà không gọi lại model, không chạy lại tool và không hỏi lại approval đã có
+- Snapshot workspace bằng git sau mỗi bước (khi workspace là git repo), Resume có thể khôi phục về snapshot sạch gần nhất; tùy chọn tự Resume khi khởi động
 - Streaming từ model và heartbeat: dashboard hiện "tín hiệu cuối N giây trước" và cảnh báo khi agent có thể bị treo
 
 > Đây là **khung v0.1**, chưa phải sản phẩm hoàn thiện. Xem phần [Giới hạn v0.1](#giới-hạn-v01).
@@ -137,6 +138,9 @@ Mọi cấu hình đến từ biến môi trường; file `.env` không được
 | `AGENT_RETRY_MAX_DELAY` | `60` | Số giây chờ tối đa giữa hai lần thử lại |
 | `AGENT_STUCK_AFTER` | `90` | Dashboard cảnh báo agent có thể bị treo khi không nhận được dữ liệu từ model quá số giây này |
 | `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
+| `AGENT_SNAPSHOTS` | `1` | Snapshot workspace bằng git trước run và sau mỗi bước, khi workspace là thư mục gốc của một git repo. Không đụng tới branch, index hay file của bạn. `0` để tắt |
+| `AGENT_AUTO_RESUME` | `0` | `1` để server tự Resume các run bị ngắt (`interrupted`) khi khởi động lại, khỏi phải bấm. Không tự khôi phục workspace |
+| `AGENT_AUTO_RESUME_MAX` | `3` | Một run được tự Resume tối đa bấy nhiêu lần, để bước làm sập server không lặp mãi |
 
 Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 
@@ -257,8 +261,8 @@ Chi tiết: [`docs/security.md`](docs/security.md)
 - Mới có mock mode và một provider tương thích OpenAI; chưa có provider khác hay profile cấu hình riêng.
 - Dashboard nhận event bằng polling, API có SSE cho event. Text model đang stream chưa hiện trên dashboard, chỉ hiện số ký tự đã nhận.
 - Developer/Tester dùng tool cơ bản; chưa có công cụ sửa patch/diff chuyên dụng.
-- Resume chạy lại bước chưa xong từ đầu bước đó; chưa chạy tiếp được từ giữa một bước (ví dụ Developer đã làm được một nửa). Approval của bước đó sẽ được hỏi lại.
-- Run không tự chạy tiếp sau khi khởi động lại server; nó chuyển sang `interrupted` và chờ người dùng bấm Resume.
+- Resume chạy tiếp từ lần gọi model hoặc tool cuối đã ghi. Một `run_command` đã duyệt nhưng chưa ghi được kết quả lúc server chết sẽ được hỏi duyệt lại, vì có thể nó đã chạy rồi.
+- Mặc định run bị ngắt chờ người dùng bấm Resume; bật `AGENT_AUTO_RESUME=1` để tự chạy tiếp khi khởi động.
 - Context chuyển giữa các agent còn đơn giản, chưa có memory dài hạn hay RAG.
 
 ## License

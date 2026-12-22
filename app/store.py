@@ -16,7 +16,12 @@ def utc_now() -> str:
 
 
 class Store:
-    """Small SQLite store for runs, events, and approvals."""
+    """Small SQLite store for runs, events, approvals, checkpoints and journals.
+
+    The database runs in WAL mode with ``synchronous=FULL``: every committed
+    write is on disk before the call returns, so a crash or power cut right
+    after a journal entry or checkpoint does not lose it.
+    """
 
     def __init__(self, database: Path):
         self.database = database
@@ -33,8 +38,11 @@ class Store:
         locked on Windows.
         """
         with self._lock:
-            conn = sqlite3.connect(self.database, check_same_thread=False)
+            conn = sqlite3.connect(self.database, check_same_thread=False, timeout=30)
             conn.row_factory = sqlite3.Row
+            # Durable commits: in WAL mode, NORMAL can lose the last
+            # transactions on power loss, FULL cannot.
+            conn.execute("PRAGMA synchronous=FULL")
             try:
                 with conn:
                     yield conn
@@ -43,6 +51,13 @@ class Store:
 
     def _init_db(self) -> None:
         with self._connection() as conn:
+            # WAL is a property of the database file and stays on once set.
+            # Some file systems (network drives) cannot use it; SQLite then
+            # keeps its default journal, which is still crash-safe.
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.DatabaseError:
+                pass
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS runs (
@@ -87,6 +102,33 @@ class Store:
                     output TEXT NOT NULL,
                     usage_json TEXT NOT NULL,
                     approvals_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, step_index)
+                );
+
+                -- Write-ahead journal of the step a run is on: model answers,
+                -- tool calls, approvals and tool results, appended as they
+                -- happen and deleted with the step's checkpoint. A resumed
+                -- run replays it instead of redoing the step from its start.
+                CREATE TABLE IF NOT EXISTS step_journal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS step_journal_run
+                    ON step_journal(run_id, step_index, id);
+
+                -- Git snapshots of the workspace: step_index -1 is the state
+                -- before the run started, n the state after step n finished.
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    run_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    agent_id TEXT,
+                    commit_sha TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (run_id, step_index)
                 );
@@ -291,7 +333,13 @@ class Store:
         usage: dict[str, Any],
         approvals: list[str],
     ) -> None:
+        """Save a finished step and delete its journal in one transaction,
+        so a crash leaves either the journal or the checkpoint, never neither."""
         with self._connection() as conn:
+            conn.execute(
+                "DELETE FROM step_journal WHERE run_id = ? AND step_index = ?",
+                (run_id, step_index),
+            )
             conn.execute(
                 """
                 INSERT OR REPLACE INTO checkpoints(
@@ -327,5 +375,95 @@ class Store:
         with self._connection() as conn:
             rows = conn.execute(
                 f"SELECT * FROM runs WHERE status IN ({marks})", tuple(sorted(statuses))
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    # --- Step journal --------------------------------------------------------
+
+    def append_journal(
+        self, run_id: str, step_index: int, agent_id: str, kind: str, data: dict[str, Any]
+    ) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO step_journal(run_id, step_index, agent_id, kind, data_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, step_index, agent_id, kind, json.dumps(data), utc_now()),
+            )
+
+    def list_journal(self, run_id: str, step_index: int | None = None) -> list[dict]:
+        query = "SELECT * FROM step_journal WHERE run_id = ?"
+        values: list[Any] = [run_id]
+        if step_index is not None:
+            query += " AND step_index = ?"
+            values.append(step_index)
+        with self._connection() as conn:
+            rows = conn.execute(query + " ORDER BY id ASC", values).fetchall()
+        entries: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            item["data"] = json.loads(item.pop("data_json") or "{}")
+            entries.append(item)
+        return entries
+
+    def clear_journal(
+        self, run_id: str, *, step_index: int | None = None, keep_step: int | None = None
+    ) -> int:
+        """Delete the run's journal: only step_index's entries if given, else
+        all of them except keep_step's."""
+        query = "DELETE FROM step_journal WHERE run_id = ?"
+        values: list[Any] = [run_id]
+        if step_index is not None:
+            query += " AND step_index = ?"
+            values.append(step_index)
+        elif keep_step is not None:
+            query += " AND step_index != ?"
+            values.append(keep_step)
+        with self._connection() as conn:
+            return conn.execute(query, values).rowcount
+
+    def journal_summary(self, run_id: str, step_index: int) -> dict[str, Any] | None:
+        """Counts of a step's journal entries by kind, without their contents."""
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT agent_id, kind, COUNT(*) AS n FROM step_journal
+                WHERE run_id = ? AND step_index = ? GROUP BY agent_id, kind
+                """,
+                (run_id, step_index),
+            ).fetchall()
+        if not rows:
+            return None
+        counts = {row["kind"]: row["n"] for row in rows}
+        return {"step_index": step_index, "agent_id": rows[0]["agent_id"], "counts": counts}
+
+    def get_approval(self, approval_id: str) -> dict | None:
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["payload"] = json.loads(item.pop("payload_json") or "{}")
+        return item
+
+    # --- Workspace snapshots -------------------------------------------------
+
+    def save_snapshot(
+        self, run_id: str, step_index: int, agent_id: str | None, commit_sha: str
+    ) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO snapshots(run_id, step_index, agent_id, commit_sha, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, step_index, agent_id, commit_sha, utc_now()),
+            )
+
+    def list_snapshots(self, run_id: str) -> list[dict]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM snapshots WHERE run_id = ? ORDER BY step_index ASC", (run_id,)
             ).fetchall()
         return [dict(row) for row in rows]

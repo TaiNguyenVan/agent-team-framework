@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import threading
@@ -9,8 +10,9 @@ from typing import Any
 
 from .agents import AGENT_BY_ID, agent_tree
 from .config import Settings
-from .provider import ProviderError, build_provider
+from .provider import ChatResult, ProviderError, build_provider
 from .retry import retry_delay
+from .snapshots import SnapshotError, WorkspaceSnapshots
 from .store import Store
 from .tools import ToolError, ToolExecutor, is_valid_git_target
 from . import usage as token_usage
@@ -30,8 +32,60 @@ RESUMABLE_STATUSES = frozenset({"failed", "cancelled", "interrupted"})
 FINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 
 
+# Tools that are not run again by themselves when a resume finds them
+# approved but without a recorded result: the command may already have run
+# (and had its effects) before the server stopped, so the user decides again.
+REPLAY_UNSAFE_TOOLS = frozenset({"run_command"})
+RESUME_NOTE = (
+    "The server stopped after this command was approved and before its result was "
+    "saved, so it may already have run. Approve only if running it again is safe."
+)
+
+
 class RunNotResumable(ValueError):
     """The run cannot be resumed now (it is running, completed, or changed)."""
+
+
+def _fingerprint(messages: list[dict[str, Any]], tools: tuple[str, ...]) -> str:
+    """Identifies a step's starting prompt and tools, so a journal is only
+    replayed into the same conversation it was recorded from."""
+    payload = json.dumps({"messages": messages, "tools": list(tools)}, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class StepReplay:
+    """A step's journal, read back for a resume.
+
+    ``models`` maps each model call of the step (``turn``) to its recorded
+    answer; ``calls`` maps (turn, index of the tool call) to what is known
+    about that tool call: started, approval id and decision, and result.
+    """
+
+    def __init__(self, entries: list[dict[str, Any]]):
+        self.models: dict[int, dict[str, Any]] = {}
+        self.calls: dict[tuple[int, int], dict[str, Any]] = {}
+        for entry in entries:
+            data = entry["data"]
+            kind = entry["kind"]
+            if kind == "model_result":
+                self.models[data["turn"]] = data
+                continue
+            if kind not in {"tool_started", "approval_requested", "approval_decided", "tool_result"}:
+                continue
+            record = self.calls.setdefault((data["turn"], data["index"]), {})
+            if kind == "tool_started":
+                record["started"] = True
+            elif kind == "approval_requested":
+                record["approval_id"] = data["approval_id"]
+            elif kind == "approval_decided":
+                record["approval_id"] = data["approval_id"]
+                record["approved"] = bool(data["approved"])
+            else:
+                record["result"] = data
+
+    @property
+    def tool_results(self) -> int:
+        return sum(1 for record in self.calls.values() if "result" in record)
 
 
 def _iso(timestamp: float) -> str:
@@ -90,12 +144,15 @@ class WorkflowManager:
         # Runs whose thread is working in this process.
         self._active: set[str] = set()
         self._lock = threading.Lock()
+        # Runs this process marked interrupted when it started.
+        self.interrupted_on_start: list[str] = []
         self._mark_interrupted_runs()
 
     def _mark_interrupted_runs(self) -> None:
         """Runs left in progress by a previous server process cannot continue
         by themselves: mark them interrupted so they can be resumed."""
         for run in self.store.list_runs_with_status(set(ACTIVE_STATUSES)):
+            self.interrupted_on_start.append(run["id"])
             expired = self.store.expire_pending_approvals(run["id"])
             message = "Server stopped while the run was in progress"
             self.store.update_run(run["id"], status="interrupted", error=message)
@@ -190,13 +247,21 @@ class WorkflowManager:
             index += 1
         return definition, index, context
 
-    def resume_run(self, run_id: str) -> dict | None:
+    def resume_run(
+        self, run_id: str, restore_workspace: bool = False, *, auto: bool = False
+    ) -> dict | None:
         """Continue a failed, cancelled or interrupted run from its first
         unfinished step, reusing the outputs and approvals of finished steps.
 
-        The unfinished step starts over from its beginning: its earlier model
-        calls and tool calls are not replayed, so approvals it asked for are
-        asked again.
+        The unfinished step continues from its journal: recorded model answers,
+        tool results and approval decisions are reused, and only what was not
+        recorded runs again (see ``_run_agent``).
+
+        With ``restore_workspace`` the workspace is first put back to its git
+        snapshot from the end of the last finished step (or from before the
+        run, if no step finished), and the unfinished step starts over from
+        its beginning, because its journal describes files that are gone.
+        The workspace as it was is snapshotted first, so nothing is lost.
         """
         run = self.store.get_run(run_id)
         if not run:
@@ -214,6 +279,19 @@ class WorkflowManager:
         if start_index >= len(definition.steps):
             raise RunNotResumable("every step already finished; nothing to resume")
 
+        step_agent = definition.steps[start_index].agent_id
+        restored: dict[str, Any] | None = None
+        if restore_workspace:
+            restored = self._restore_workspace(run_id, start_index)
+            self.store.clear_journal(run_id)
+        else:
+            # Only the unfinished step's journal can be replayed.
+            self.store.clear_journal(run_id, keep_step=start_index)
+        journal = self.store.journal_summary(run_id, start_index)
+        replays_usage = bool(
+            journal and journal["agent_id"] == step_agent and journal["counts"].get("model_result")
+        )
+
         events = self.store.list_events(run_id)
         with self._lock:
             # Count tokens used so far, so AGENT_MAX_RUN_TOKENS covers the
@@ -222,6 +300,8 @@ class WorkflowManager:
             self._agent_usage[run_id] = {
                 agent_id: dict(usage)
                 for agent_id, usage in token_usage.summarize(events, live)["agents"].items()
+                # Replaying the journal adds that step's recorded calls again.
+                if not (replays_usage and agent_id == step_agent)
             }
         expired = self.store.expire_pending_approvals(run_id)
         resumes = sum(1 for event in events if event["type"] == "RUN_RESUMED")
@@ -237,6 +317,9 @@ class WorkflowManager:
                 "reused_agents": list(context),
                 "expired_approvals": expired,
                 "resume_count": resumes + 1,
+                "auto": auto,
+                "restored_workspace": restored is not None,
+                "journal": journal["counts"] if journal else {},
             },
         )
         self._start(
@@ -244,6 +327,73 @@ class WorkflowManager:
             start_index=start_index, context=context,
         )
         return self.get_run_detail(run_id)
+
+    def _restore_workspace(self, run_id: str, start_index: int) -> dict[str, Any]:
+        """Put the workspace back to the snapshot taken right before step
+        start_index (after the step before it, or before the run)."""
+        point = next(
+            (snap for snap in self.store.list_snapshots(run_id)
+             if snap["step_index"] == start_index - 1),
+            None,
+        )
+        if point is None:
+            raise RunNotResumable("this run has no workspace snapshot to restore")
+        snapshots = WorkspaceSnapshots(self.settings.workspace)
+        reason = snapshots.unavailable_reason()
+        if reason:
+            raise RunNotResumable(f"cannot restore the workspace: {reason}")
+        try:
+            before = snapshots.snapshot(
+                run_id, f"agent-team run {run_id}: workspace before restoring step {start_index}"
+            )
+            counts = snapshots.restore(point["commit_sha"])
+        except SnapshotError as exc:
+            raise RunNotResumable(f"cannot restore the workspace: {exc}") from exc
+        data = {
+            "commit": point["commit_sha"],
+            "step_index": point["step_index"],
+            "agent_id": point["agent_id"],
+            "before_restore": before,
+            **counts,
+        }
+        self.store.add_event(
+            run_id,
+            "WORKSPACE_RESTORED",
+            f"Workspace restored to the snapshot {'before the run' if point['step_index'] < 0 else 'after ' + str(point['agent_id'])}",
+            data=data,
+        )
+        return data
+
+    def resume_interrupted_runs(self) -> list[str]:
+        """Resume the runs this process found interrupted (AGENT_AUTO_RESUME).
+
+        A run is not resumed automatically after AGENT_AUTO_RESUME_MAX
+        automatic resumes, so a step that keeps crashing the server stops.
+        The workspace is never restored automatically.
+        """
+        resumed: list[str] = []
+        for run_id in self.interrupted_on_start:
+            events = self.store.list_events(run_id)
+            autos = sum(
+                1 for event in events
+                if event["type"] == "RUN_RESUMED" and event["data"].get("auto")
+            )
+            reason = None
+            if autos >= self.settings.auto_resume_max:
+                reason = f"already resumed automatically {autos} times"
+            else:
+                try:
+                    self.resume_run(run_id, auto=True)
+                except RunNotResumable as exc:
+                    reason = str(exc)
+                else:
+                    resumed.append(run_id)
+            if reason:
+                self.store.add_event(
+                    run_id, "AUTO_RESUME_SKIPPED", f"Not resumed automatically: {reason}",
+                    data={"reason": reason},
+                )
+        return resumed
 
     def get_run_detail(self, run_id: str) -> dict | None:
         run = self.store.get_run(run_id)
@@ -275,6 +425,22 @@ class WorkflowManager:
         run["resume_from"] = (
             definition.steps[resume_index].agent_id if run["resumable"] and definition else None
         )
+        snapshots = self.store.list_snapshots(run_id)
+        run["snapshots"] = [
+            {key: snap[key] for key in ("step_index", "agent_id", "commit_sha", "created_at")}
+            for snap in snapshots
+        ]
+        journal = None
+        restore_point = None
+        if run["resumable"]:
+            journal = self.store.journal_summary(run_id, resume_index)
+            if journal and journal["agent_id"] != run["resume_from"]:
+                journal = None
+            restore_point = next(
+                (snap for snap in run["snapshots"] if snap["step_index"] == resume_index - 1), None
+            )
+        run["journal"] = journal
+        run["restore_point"] = restore_point
         run["activity"] = self.get_activity(run_id)
         run["stuck_after_seconds"] = self.settings.stuck_after_seconds
         run["agents"] = agent_tree()
@@ -419,10 +585,23 @@ class WorkflowManager:
             return bool(flag and flag.is_set())
 
     def _request_approval(
-        self, run_id: str, agent_id: str, action: str, payload: dict[str, Any]
+        self,
+        run_id: str,
+        agent_id: str,
+        action: str,
+        payload: dict[str, Any],
+        journal: tuple[int, int, int] | None = None,
     ) -> bool:
+        """Ask the user and wait. ``journal`` is (step_index, turn, index) of
+        the tool call, so the request and the user's decision are journaled."""
         approval = self.store.create_approval(run_id, agent_id, action, payload)
         approval_id = approval["id"]
+        if journal:
+            step_index, turn, index = journal
+            self.store.append_journal(
+                run_id, step_index, agent_id, "approval_requested",
+                {"turn": turn, "index": index, "approval_id": approval_id},
+            )
         waiter = threading.Event()
         with self._lock:
             self._approval_waiters[approval_id] = waiter
@@ -439,8 +618,10 @@ class WorkflowManager:
         )
 
         deadline = time.time() + self.settings.approval_timeout_seconds
+        decided = False
         while time.time() < deadline:
             if waiter.wait(timeout=0.5):
+                decided = True
                 break
             if self._is_cancelled(run_id):
                 break
@@ -457,6 +638,12 @@ class WorkflowManager:
         with self._lock:
             decision = self._approval_decisions.pop(approval_id, False)
             self._approval_waiters.pop(approval_id, None)
+        if journal and decided:
+            step_index, turn, index = journal
+            self.store.append_journal(
+                run_id, step_index, agent_id, "approval_decided",
+                {"turn": turn, "index": index, "approval_id": approval_id, "approved": decision},
+            )
         self._set_agent_status(run_id, agent_id, "running")
         self._set_activity(run_id, agent_id, "tool", tool=action)
         if not self._is_cancelled(run_id):
@@ -488,6 +675,10 @@ class WorkflowManager:
                     },
                 )
 
+            snapshots = self._snapshotter(run_id)
+            if snapshots and start_index == 0 and not context:
+                self._snapshot(run_id, snapshots, -1, None)
+
             for index, step in enumerate(workflow.steps):
                 if index < start_index:
                     continue
@@ -495,11 +686,15 @@ class WorkflowManager:
                     raise InterruptedError("Run cancelled by user")
                 with self._lock:
                     self._step_approvals[run_id] = []
-                output, usage = self._run_agent(run_id, task, context, workflow, step, target)
+                output, usage = self._run_agent(
+                    run_id, task, context, workflow, step, target, step_index=index
+                )
                 context[step.agent_id] = output
                 with self._lock:
                     approvals = list(self._step_approvals.get(run_id, []))
                 self.store.save_checkpoint(run_id, index, step.agent_id, output, usage, approvals)
+                if snapshots:
+                    self._snapshot(run_id, snapshots, index, step.agent_id)
 
             result = context.get(workflow.result_agent, "")
             self.store.update_run(run_id, status="completed", result=result)
@@ -545,6 +740,35 @@ class WorkflowManager:
                 for agent_id, status in statuses.items():
                     if status in {"running", "waiting_approval"}:
                         statuses[agent_id] = "stopped"
+
+    def _snapshotter(self, run_id: str) -> WorkspaceSnapshots | None:
+        """Snapshots for this run, or None (with an event saying why)."""
+        if not self.settings.snapshots:
+            return None
+        snapshots = WorkspaceSnapshots(self.settings.workspace)
+        reason = snapshots.unavailable_reason()
+        if reason:
+            self.store.add_event(
+                run_id, "WORKSPACE_SNAPSHOT_SKIPPED", f"No workspace snapshots: {reason}",
+                data={"reason": reason},
+            )
+            return None
+        return snapshots
+
+    def _snapshot(
+        self, run_id: str, snapshots: WorkspaceSnapshots, step_index: int, agent_id: str | None
+    ) -> None:
+        """Snapshot the workspace; a failure is reported, never fatal."""
+        label = "before the run" if step_index < 0 else f"after step {step_index} ({agent_id})"
+        try:
+            commit = snapshots.snapshot(run_id, f"agent-team run {run_id}: {label}")
+        except (SnapshotError, OSError) as exc:
+            self.store.add_event(
+                run_id, "WORKSPACE_SNAPSHOT_FAILED", f"Workspace snapshot {label} failed: {exc}",
+                agent_id=agent_id, data={"step_index": step_index, "error": str(exc)[:1000]},
+            )
+            return
+        self.store.save_snapshot(run_id, step_index, agent_id, commit)
 
     def _chat(
         self,
@@ -620,6 +844,50 @@ class WorkflowManager:
                     time.sleep(delay)
         raise AssertionError("unreachable")
 
+    def _open_journal(
+        self, run_id: str, step_index: int, agent_id: str, fingerprint: str
+    ) -> StepReplay | None:
+        """The step's journal to replay, or None for a fresh start.
+
+        A journal from another agent or from a different starting prompt
+        (the workflow or prompts changed) is discarded, not replayed.
+        """
+        entries = self.store.list_journal(run_id, step_index)
+        started = next((e for e in entries if e["kind"] == "step_started"), None)
+        if entries and (
+            started is None
+            or started["agent_id"] != agent_id
+            or started["data"].get("fingerprint") != fingerprint
+        ):
+            self.store.clear_journal(run_id, step_index=step_index)
+            self.store.add_event(
+                run_id,
+                "STEP_JOURNAL_DISCARDED",
+                f"{agent_id}: saved progress of this step no longer matches; starting it over",
+                agent_id=agent_id,
+                data={"step_index": step_index, "entries": len(entries)},
+            )
+            entries = []
+        if not entries:
+            self.store.append_journal(
+                run_id, step_index, agent_id, "step_started", {"fingerprint": fingerprint}
+            )
+            return None
+        replay = StepReplay(entries)
+        self.store.add_event(
+            run_id,
+            "STEP_REPLAY",
+            f"{agent_id} continues from saved progress: {len(replay.models)} model calls, "
+            f"{replay.tool_results} tool results",
+            agent_id=agent_id,
+            data={
+                "step_index": step_index,
+                "model_calls": len(replay.models),
+                "tool_results": replay.tool_results,
+            },
+        )
+        return replay
+
     def _run_agent(
         self,
         run_id: str,
@@ -628,7 +896,19 @@ class WorkflowManager:
         workflow: WorkflowDefinition,
         step: WorkflowStep,
         target: str | None,
+        step_index: int = 0,
     ) -> tuple[str, dict[str, Any]]:
+        """Run one step: call the model and the tools it asks for.
+
+        Every model answer, tool call, approval decision and tool result is
+        journaled as it happens (see Store.append_journal). If the step's
+        journal already has entries, the step continues from them: recorded
+        answers and tool results are reused instead of calling the model or
+        running the tool again, and recorded decisions are reused instead of
+        asking the user again. A tool call that started but has no recorded
+        result runs again, except run_command (REPLAY_UNSAFE_TOOLS), whose
+        approval is asked again because the command may already have run.
+        """
         agent_id = step.agent_id
         stage_title = step.title
         agent = AGENT_BY_ID[agent_id]
@@ -659,24 +939,68 @@ class WorkflowManager:
             {"role": "user", "content": user_prompt},
         ]
 
-        executor = ToolExecutor(
-            self.settings.workspace,
-            approval_callback=lambda aid, action, payload: self._request_approval(
-                run_id, aid, action, payload
-            ),
-        )
+        # How the current tool call's approval is handled: asked normally,
+        # answered from the journal (preset), or asked again with a note.
+        approval_plan: dict[str, Any] = {}
+
+        def approve(aid: str, action: str, payload: dict[str, Any]) -> bool:
+            preset = approval_plan.get("preset")
+            if preset is not None:
+                approval_id = approval_plan.get("approval_id")
+                if approval_id:
+                    with self._lock:
+                        self._step_approvals.setdefault(run_id, []).append(approval_id)
+                self.store.add_event(
+                    run_id,
+                    "APPROVAL_REUSED",
+                    f"{aid} reuses the earlier {'approval' if preset else 'rejection'} of {action}",
+                    agent_id=aid,
+                    data={"approval_id": approval_id, "approved": preset, "action": action},
+                )
+                return preset
+            if approval_plan.get("note"):
+                payload = {**payload, "resume_note": approval_plan["note"]}
+            decision = self._request_approval(
+                run_id, aid, action, payload, journal=approval_plan.get("journal")
+            )
+            if not decision and self._is_cancelled(run_id):
+                # Not the user's answer: leave the call unrecorded so a resume asks again.
+                raise InterruptedError("Run cancelled by user")
+            return decision
+
+        executor = ToolExecutor(self.settings.workspace, approval_callback=approve)
         tools = effective_tools(workflow, step, agent)
         tool_schemas = executor.schemas_for(tools) if tools else None
+        replay = self._open_journal(run_id, step_index, agent_id, _fingerprint(messages, tools))
+
+        def journal(kind: str, data: dict[str, Any]) -> None:
+            self.store.append_journal(run_id, step_index, agent_id, kind, data)
 
         final_content = ""
         agent_usage = token_usage.empty_usage()
-        for _step in range(self.settings.max_tool_steps + 1):
+        for turn in range(self.settings.max_tool_steps + 1):
             if self._is_cancelled(run_id):
                 raise InterruptedError("Run cancelled by user")
-            result = self._chat(run_id, agent_id, messages, tool_schemas)
-            call_usage = getattr(result, "usage", None) or token_usage.estimate_call_usage(
-                messages, tool_schemas, result.content, result.tool_calls
-            )
+            recorded = replay.models.get(turn) if replay else None
+            if recorded is not None:
+                result = ChatResult(
+                    content=recorded.get("content") or "", tool_calls=recorded.get("tool_calls")
+                )
+                call_usage = recorded.get("usage") or token_usage.empty_usage()
+            else:
+                result = self._chat(run_id, agent_id, messages, tool_schemas)
+                call_usage = getattr(result, "usage", None) or token_usage.estimate_call_usage(
+                    messages, tool_schemas, result.content, result.tool_calls
+                )
+                journal(
+                    "model_result",
+                    {
+                        "turn": turn,
+                        "content": result.content or "",
+                        "tool_calls": result.tool_calls,
+                        "usage": call_usage,
+                    },
+                )
             agent_usage = self._record_usage(run_id, agent_id, call_usage)
             self._check_token_limit(run_id, agent_id)
             if result.content:
@@ -691,7 +1015,7 @@ class WorkflowManager:
                     "tool_calls": result.tool_calls,
                 }
             )
-            for call in result.tool_calls:
+            for index, call in enumerate(result.tool_calls):
                 function = call.get("function", {})
                 tool_name = function.get("name", "")
                 raw_args = function.get("arguments") or "{}"
@@ -699,6 +1023,46 @@ class WorkflowManager:
                     arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
                 except json.JSONDecodeError:
                     arguments = {}
+                known = dict(replay.calls.get((turn, index), {})) if replay else {}
+
+                if "result" in known:
+                    # Finished before the stop: the model already built on
+                    # this result, so reuse it exactly.
+                    tool_output = known["result"]["output"]
+                    if known.get("approval_id"):
+                        with self._lock:
+                            self._step_approvals.setdefault(run_id, []).append(known["approval_id"])
+                    self.store.add_event(
+                        run_id,
+                        "TOOL_CALL_REPLAYED",
+                        f"{tool_name} result reused",
+                        agent_id=agent_id,
+                        data={"tool": tool_name, "arguments": arguments, "output": tool_output[:4000]},
+                    )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": call.get("id", tool_name), "content": tool_output}
+                    )
+                    continue
+
+                approval_plan.clear()
+                approval_plan["journal"] = (step_index, turn, index)
+                if known.get("approval_id") and "approved" not in known:
+                    # The decision may have been saved just before the stop
+                    # without its journal entry. A rejection is not trusted
+                    # here: pending approvals are rejected on restart.
+                    stored = self.store.get_approval(known["approval_id"])
+                    if stored and stored["status"] == "approved":
+                        known["approved"] = True
+                if known.get("approved") is False:
+                    approval_plan.update(preset=False, approval_id=known["approval_id"])
+                elif known.get("approved") is True:
+                    if tool_name in REPLAY_UNSAFE_TOOLS:
+                        approval_plan["note"] = RESUME_NOTE
+                    else:
+                        approval_plan.update(preset=True, approval_id=known["approval_id"])
+                if not known.get("started"):
+                    journal("tool_started", {"turn": turn, "index": index, "tool": tool_name, "arguments": arguments})
+
                 self.store.add_event(
                     run_id,
                     "TOOL_CALL_STARTED",
@@ -714,9 +1078,16 @@ class WorkflowManager:
                         raise ToolError(f"Tool not available in this stage: {tool_name}")
                     tool_output = executor.execute(agent_id, tool_name, arguments)
                     event_type = "TOOL_CALL_FINISHED"
+                except InterruptedError:
+                    raise
                 except Exception as exc:
                     tool_output = f"Tool error: {exc}"
                     event_type = "TOOL_CALL_ERROR"
+                journal(
+                    "tool_result",
+                    {"turn": turn, "index": index, "tool": tool_name, "output": tool_output,
+                     "event_type": event_type},
+                )
                 self.store.add_event(
                     run_id,
                     event_type,

@@ -126,15 +126,31 @@ OPENAPI = {
         "/api/runs/{run_id}/resume": {
             "post": {
                 "summary": "Resume a failed, cancelled or interrupted run from its first unfinished step",
-                "description": "Outputs and approvals of finished steps are reused; the unfinished step "
-                "starts over from its beginning.",
+                "description": "Outputs and approvals of finished steps are reused. The unfinished step "
+                "continues from its journal: recorded model answers, tool results and approvals are "
+                "reused; an approved run_command without a recorded result is asked again. With "
+                "restore_workspace the workspace is restored to its git snapshot from before the "
+                "unfinished step, which then starts over.",
                 "parameters": [
                     {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],
+                "requestBody": {
+                    "required": False,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "properties": {"restore_workspace": {"type": "boolean", "default": False}},
+                            }
+                        }
+                    },
+                },
                 "responses": {
                     "200": {"description": "Run resumed; run detail"},
+                    "400": {"description": "restore_workspace is not a boolean"},
                     "404": {"description": "Run not found"},
-                    "409": {"description": "Run is in progress, completed, or has nothing left to run"},
+                    "409": {"description": "Run is in progress, completed, has nothing left to run, "
+                            "or its workspace cannot be restored"},
                 },
             }
         },

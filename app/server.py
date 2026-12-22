@@ -176,7 +176,10 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                     run = manager.cancel_run(match.group(1))
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/resume", path):
-                    run = manager.resume_run(match.group(1))
+                    restore = body.get("restore_workspace", False)
+                    if not isinstance(restore, bool):
+                        raise ValueError("restore_workspace must be true or false")
+                    run = manager.resume_run(match.group(1), restore_workspace=restore)
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
                 else:
                     self._send_json({"error": "not found"}, 404)
@@ -233,6 +236,11 @@ def serve(settings: Settings | None = None) -> None:
     print(f"API docs:  http://{settings.host}:{settings.port}/docs")
     print(f"Provider:  {settings.provider_mode} / model={settings.model}")
     print(f"Workspace: {settings.workspace.resolve()}")
+    if manager.interrupted_on_start:
+        print(f"Interrupted runs found: {len(manager.interrupted_on_start)}")
+        if settings.auto_resume:
+            resumed = manager.resume_interrupted_runs()
+            print(f"Resumed automatically: {', '.join(resumed) or 'none'}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
