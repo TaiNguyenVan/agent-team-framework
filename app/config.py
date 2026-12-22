@@ -31,6 +31,8 @@ class Settings:
     approval_timeout_seconds: int = 3600
     max_tool_steps: int = 8
     request_timeout_seconds: int = 180
+    # Tokens one run may use across all agents; 0 means no limit.
+    max_run_tokens: int = 0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +65,7 @@ class Settings:
             approval_timeout_seconds=int(os.getenv("AGENT_APPROVAL_TIMEOUT", "3600")),
             max_tool_steps=int(os.getenv("AGENT_MAX_TOOL_STEPS", "8")),
             request_timeout_seconds=int(os.getenv("AGENT_REQUEST_TIMEOUT", "180")),
+            max_run_tokens=max(int(os.getenv("AGENT_MAX_RUN_TOKENS", "0")), 0),
         )
 
     @property
@@ -79,4 +82,5 @@ class Settings:
             "base_url_configured": bool(self.base_url),
             "api_key_configured": bool(self.api_key),
             "workspace": str(self.workspace),
+            "max_run_tokens": self.max_run_tokens,
         }

@@ -35,7 +35,8 @@ Response mẫu:
   "model": "deepseek-coder",
   "base_url_configured": false,
   "api_key_configured": false,
-  "workspace": "workspace-demo"
+  "workspace": "workspace-demo",
+  "max_run_tokens": 0
 }
 ```
 
@@ -294,7 +295,7 @@ http://127.0.0.1:8765/docs/architecture.md
 |---|---|
 | `RUN_STARTED` | Run bắt đầu |
 | `RUN_FINISHED` | Run hoàn thành, `data.usage` chứa tổng token của run |
-| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi |
+| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
 | `AGENT_STARTED` | Agent bắt đầu stage |

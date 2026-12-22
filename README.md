@@ -129,6 +129,7 @@ Mọi cấu hình đến từ biến môi trường; file `.env` không được
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự từ chối |
 | `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng gọi tool tối đa cho một agent |
 | `AGENT_REQUEST_TIMEOUT` | `180` | Timeout một request tới AI, tính bằng giây |
+| `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
 
 Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 
@@ -226,7 +227,8 @@ agent-team-framework/
 
 - API không có xác thực, nên server chỉ chạy trên địa chỉ loopback và từ chối request có `Host` hoặc `Origin` không phải local, cũng như POST không phải JSON. Không mở server ra mạng khi chưa thêm xác thực.
 - Agent chỉ đọc/ghi trong `AGENT_WORKSPACE`; symlink trỏ ra ngoài và đường dẫn trong `.git/` bị chặn.
-- `write_file` và `run_command` luôn chờ người dùng phê duyệt. `run_command` không có sandbox nào khác ngoài bước phê duyệt, nên chỉ trỏ `AGENT_WORKSPACE` tới một project thật khi đã hiểu rõ luồng này.
+- `write_file` và `run_command` luôn chờ người dùng phê duyệt. `run_command` không có sandbox nào khác ngoài bước phê duyệt, nên chỉ trỏ `AGENT_WORKSPACE` tới một project thật khi đã hiểu rõ luồng này. Lệnh chạy không nhận các biến môi trường trông như secret (`AI_*`, `COMPANY_AI_*`, tên có `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`...).
+- Agent không đọc được file secret như `.env`, `.env.*` (trừ `.env.example`), `*.pem`, `*.key`, `id_rsa` hay thư mục `.ssh`, `.aws`. Các file này cũng bị bỏ khỏi kết quả liệt kê, tìm kiếm và git diff.
 - API key chỉ đọc từ biến môi trường, không ghi vào database, event log hay dashboard.
 
 Chi tiết: [`docs/security.md`](docs/security.md)

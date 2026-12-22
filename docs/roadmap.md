@@ -21,7 +21,7 @@ Mục tiêu: dùng hằng ngày ở công ty một cách an toàn.
 
 - Kiểm chứng endpoint DeepSeek: chat, streaming, tool calling, context limit.
 - Thêm cấu hình profile Company rõ ràng.
-- Chặn đọc file secret mặc định.
+- Chặn đọc file secret mặc định. (Đã có cho tool file và git tool.)
 - Allowlist lệnh build/test thường dùng.
 - Hiển thị diff trước/sau khi Developer sửa file.
 - Nối MCP công ty từng server một.

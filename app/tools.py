@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Callable
@@ -140,7 +141,123 @@ GIT_OUTPUT_LIMIT = 20_000
 
 def is_valid_git_target(target: str) -> bool:
     return bool(GIT_TARGET_RE.fullmatch(target))
+
+
 IGNORED_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "dist", "build"}
+
+# Files and folders that usually hold secrets. File tools refuse to read them
+# and leave them out of listings, searches and git output, so their contents
+# never reach the model, the database or the dashboard. Compared in lower
+# case because Windows paths ignore case.
+SECRET_DIRS = {".ssh", ".aws", ".azure", ".gnupg", ".kube"}
+SECRET_FILE_NAMES = {
+    ".env", ".netrc", "_netrc", ".pgpass", ".pypirc", ".npmrc", ".git-credentials",
+    ".htpasswd", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+}
+SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"}
+# Templates that are meant to be shared and hold no real values.
+ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template", ".env.dist"}
+
+
+def is_secret_path(parts: tuple[str, ...] | list[str]) -> bool:
+    """True if a workspace-relative path looks like a secret file or folder."""
+    lowered = [part.lower() for part in parts]
+    if not lowered:
+        return False
+    if any(part in SECRET_DIRS for part in lowered[:-1]):
+        return True
+    name = lowered[-1]
+    if name in SECRET_DIRS or name in SECRET_FILE_NAMES:
+        return True
+    if name.startswith(".env.") and name not in ENV_TEMPLATES:
+        return True
+    return any(name.endswith(suffix) for suffix in SECRET_SUFFIXES)
+
+
+# git pathspecs that keep the same files out of git_diff and git_show.
+GIT_SECRET_EXCLUDES = [
+    *(f":(exclude,glob,icase)**/{name}" for name in sorted(SECRET_FILE_NAMES)),
+    ":(exclude,glob,icase)**/.env.*",
+    *(f":(exclude,glob,icase)**/*{suffix}" for suffix in sorted(SECRET_SUFFIXES)),
+    *(f":(exclude,glob,icase)**/{name}/**" for name in sorted(SECRET_DIRS)),
+]
+
+# Environment variables that are not passed to run_command, so an approved
+# command cannot read the AI key or other credentials of the server process.
+_SECRET_ENV_WORDS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "APIKEY", "API_KEY")
+
+
+def is_secret_env_name(name: str) -> bool:
+    upper = name.upper()
+    if upper.startswith(("COMPANY_AI_", "AI_")):
+        return True
+    if upper == "KEY" or upper.endswith("_KEY"):
+        return True
+    return any(word in upper for word in _SECRET_ENV_WORDS)
+
+
+def command_env() -> dict[str, str]:
+    return {name: value for name, value in os.environ.items() if not is_secret_env_name(name)}
+
+
+def _split_windows(command: str) -> list[str]:
+    """Split a command line the way Windows programs parse it (CommandLineToArgvW).
+
+    Backslashes are literal unless they come before a double quote; quotes
+    group words and are removed; "" inside quotes is a literal quote.
+    """
+    args: list[str] = []
+    current: list[str] = []
+    in_quotes = False
+    has_arg = False
+    i, n = 0, len(command)
+    while i < n:
+        char = command[i]
+        if char == "\\":
+            start = i
+            while i < n and command[i] == "\\":
+                i += 1
+            count = i - start
+            if i < n and command[i] == '"':
+                current.append("\\" * (count // 2))
+                if count % 2:
+                    current.append('"')
+                    i += 1
+                has_arg = True
+            else:
+                current.append("\\" * count)
+                has_arg = True
+            continue
+        if char == '"':
+            if in_quotes and i + 1 < n and command[i + 1] == '"':
+                current.append('"')
+                i += 2
+                continue
+            in_quotes = not in_quotes
+            has_arg = True
+            i += 1
+            continue
+        if char in " \t" and not in_quotes:
+            if has_arg:
+                args.append("".join(current))
+                current, has_arg = [], False
+            i += 1
+            continue
+        current.append(char)
+        has_arg = True
+        i += 1
+    if has_arg:
+        args.append("".join(current))
+    return args
+
+
+def split_command(command: str, windows: bool | None = None) -> list[str]:
+    """Split a run_command string into arguments for subprocess (shell=False)."""
+    if windows is None:
+        windows = os.name == "nt"
+    if windows:
+        return _split_windows(command)
+    return shlex.split(command)
 
 
 class ToolError(RuntimeError):
@@ -188,18 +305,57 @@ class ToolExecutor:
             return False
         return real == self.workspace or self.workspace in real.parents
 
+    def _is_secret(self, item: Path) -> bool:
+        """True if item, or the file it links to, looks like a secret."""
+        try:
+            relative = item.relative_to(self.workspace)
+        except ValueError:
+            return True
+        if is_secret_path(relative.parts):
+            return True
+        try:
+            real = item.resolve().relative_to(self.workspace)
+        except (OSError, ValueError):
+            return True
+        return is_secret_path(real.parts)
+
+    def _refuse_secret(self, item: Path, path: str) -> None:
+        if self._is_secret(item):
+            raise ToolError(f"Access to secret files is blocked: {path}")
+
+    def _walk_files(self, root: Path) -> list[Path]:
+        """Files under root, sorted, without ignored folders or secrets.
+
+        Ignored folders are matched against the path inside the workspace
+        only, so a workspace that itself sits under a folder named build,
+        dist or venv still works, and they are pruned instead of walked.
+        """
+        if root.is_file():
+            return [root]
+        found: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            current = Path(dirpath)
+            dirnames[:] = [
+                name for name in dirnames
+                if name not in IGNORED_DIRS
+                and not is_secret_path((current / name).relative_to(self.workspace).parts)
+            ]
+            for name in filenames:
+                item = current / name
+                if self._is_secret(item) or not self._inside_workspace(item):
+                    continue
+                found.append(item)
+        return sorted(found)
+
     def _tool_list_files(self, path: str = ".") -> str:
         root = self._resolve(path)
         if not root.exists():
             return f"Path does not exist: {path}"
         results: list[str] = []
-        for item in sorted(root.rglob("*")):
-            if any(part in IGNORED_DIRS for part in item.parts):
+        for item in self._walk_files(root):
+            if any(part in IGNORED_DIRS for part in item.relative_to(self.workspace).parts):
                 continue
-            if not self._inside_workspace(item):
-                continue
-            if item.is_file():
-                results.append(str(item.relative_to(self.workspace)))
+            results.append(str(item.relative_to(self.workspace)))
             if len(results) >= 200:
                 results.append("... truncated at 200 files")
                 break
@@ -207,6 +363,7 @@ class ToolExecutor:
 
     def _tool_read_file(self, path: str) -> str:
         target = self._resolve(path)
+        self._refuse_secret(target, path)
         if not target.is_file():
             raise ToolError(f"File does not exist: {path}")
         data = target.read_bytes()[:200_000]
@@ -215,12 +372,11 @@ class ToolExecutor:
     def _tool_search_text(self, query: str, path: str = ".") -> str:
         root = self._resolve(path)
         pattern = re.compile(re.escape(query), re.IGNORECASE)
+        if root.is_file():
+            self._refuse_secret(root, path)
         hits: list[str] = []
-        files = [root] if root.is_file() else sorted(root.rglob("*"))
-        for item in files:
-            if not item.is_file() or any(part in IGNORED_DIRS for part in item.parts):
-                continue
-            if not self._inside_workspace(item):
+        for item in self._walk_files(root) if root.exists() else []:
+            if any(part in IGNORED_DIRS for part in item.relative_to(self.workspace).parts):
                 continue
             try:
                 text = item.read_text(encoding="utf-8", errors="ignore")
@@ -249,12 +405,18 @@ class ToolExecutor:
         # Approval has already happened in execute(). shell=False avoids a
         # second shell interpretation layer; the command is still powerful,
         # so the approval UI must show it exactly.
-        args = shlex.split(command, posix=(os.name != "nt"))
+        try:
+            args = split_command(command)
+        except ValueError as exc:
+            raise ToolError(f"Cannot parse command: {exc}") from exc
         if not args:
             raise ToolError("Empty command")
+        env = command_env()
+        args[0] = self._find_program(args[0], env)
         completed = subprocess.run(
             args,
             cwd=self.workspace,
+            env=env,
             text=True,
             capture_output=True,
             timeout=120,
@@ -262,6 +424,20 @@ class ToolExecutor:
         )
         output = (completed.stdout + "\n" + completed.stderr).strip()
         return f"exit_code={completed.returncode}\n{output[:20000]}"
+
+    def _find_program(self, program: str, env: dict[str, str]) -> str:
+        """Full path of the program, so Windows finds npm.cmd or gradlew.bat.
+
+        A program given with a folder is looked up relative to the workspace,
+        because Windows would otherwise resolve it against the server's own
+        current directory.
+        """
+        if os.path.dirname(program):
+            candidate = Path(program)
+            if not candidate.is_absolute():
+                candidate = self.workspace / candidate
+            return shutil.which(candidate.name, path=str(candidate.parent)) or str(candidate)
+        return shutil.which(program, path=env.get("PATH")) or program
 
     # --- Read-only git tools -------------------------------------------------
 
@@ -311,13 +487,21 @@ class ToolExecutor:
         if not path:
             return []
         resolved = self._resolve(path)
-        return ["--", resolved.relative_to(self.workspace).as_posix() or "."]
+        relative = resolved.relative_to(self.workspace)
+        if is_secret_path(relative.parts):
+            raise ToolError(f"Access to secret files is blocked: {path}")
+        return ["--", relative.as_posix() or "."]
+
+    def _git_pathspec(self, path: str | None) -> list[str]:
+        """The path, if any, followed by pathspecs that leave out secret files."""
+        spec = self._git_path(path) or ["--"]
+        return [*spec, *GIT_SECRET_EXCLUDES]
 
     def _tool_git_diff(self, target: str, path: str | None = None) -> str:
         self.require_git_root()
         return self._git(
             "diff", "--no-ext-diff", "--no-textconv", "--stat", "--patch",
-            self._git_ref(target), *self._git_path(path),
+            self._git_ref(target), *self._git_pathspec(path),
         )
 
     def _tool_git_log(self, path: str | None = None, limit: int = 20) -> str:
@@ -335,4 +519,7 @@ class ToolExecutor:
         if path:
             relative = self._git_path(path)[1]
             return self._git("show", "--no-textconv", f"{ref}:{relative}")
-        return self._git("show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", ref)
+        return self._git(
+            "show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", ref,
+            *self._git_pathspec(None),
+        )
