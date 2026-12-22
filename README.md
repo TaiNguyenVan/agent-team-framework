@@ -1,41 +1,53 @@
 # Agile Agent Team Framework
 
-Version **0.1.0** — bộ khung đầu tiên cho hệ agent theo mô hình agile team nhỏ.
+[![Tests](https://github.com/TaiNguyenVan/agent-team-framework/actions/workflows/tests.yml/badge.svg)](https://github.com/TaiNguyenVan/agent-team-framework/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Mục tiêu của version này là có một hệ **chạy được ngay**, dễ đọc code, dễ mở rộng dần:
+Version **0.1.0**: bộ khung chạy một nhóm AI agent theo mô hình agile team nhỏ trên máy local, có dashboard và bước phê duyệt của con người cho mọi hành động có tác dụng phụ.
 
-- PO + Scrum Master
-- Architect + Tech Lead
-- Developer + Researcher / Analyzer / Investigator
-- Tester + Unit Test / Integration Test / System Test
-- QA
-- Backend API local
-- Dashboard tối thiểu để giao việc, xem trạng thái, xem event/output và phê duyệt tool
-- Mock mode để chạy thử không cần AI thật
-- OpenAI-compatible provider để nối endpoint DeepSeek công ty
-- Tool đọc/tìm/sửa file và chạy lệnh trong workspace, có phê duyệt cho hành động có tác dụng phụ
-- SQLite lưu run/event/approval
-- Tài liệu kiến trúc, code, API, bảo mật và roadmap
+Mục tiêu của version này là một hệ **chạy được ngay**, dễ đọc code và dễ mở rộng dần. Toàn bộ viết bằng Python thuần, không cần thư viện ngoài.
 
-> Đây là **khung v0.1**, chưa phải sản phẩm hoàn thiện. Workflow đang chạy tuần tự, chưa có MCP/skill thật, chưa có profile Home/Company hoàn chỉnh, chưa stream token từ model và dashboard chưa phải bản Agent Tree đầy đủ đã chốt trước đó.
+## Tính năng
+
+- Team 13 agent theo vai trò:
+  - Product Owner + Scrum Master
+  - Architect + Tech Lead
+  - Developer + Researcher / Analyzer / Investigator
+  - Tester + Unit Test / Integration Test / System Test
+  - QA
+- Ba workflow có sẵn: `feature`, `bugfix` và `code-review` (chỉ đọc, review một thay đổi git như `main...dev`)
+- Dashboard tối thiểu để giao việc, xem trạng thái agent, xem event/output và phê duyệt tool
+- HTTP API local, có SSE cho event và tài liệu OpenAPI
+- Mock mode để chạy thử toàn bộ workflow mà không gọi AI thật
+- Provider tương thích OpenAI (`/v1/chat/completions`) để nối với bất kỳ endpoint nào hỗ trợ chuẩn này
+- Tool đọc, tìm, ghi file và chạy lệnh trong một workspace giới hạn; ghi file và chạy lệnh phải được phê duyệt
+- Tool git chỉ đọc (`git_diff`, `git_log`, `git_show`) cho workflow review
+- SQLite lưu run, event và approval
+
+> Đây là **khung v0.1**, chưa phải sản phẩm hoàn thiện. Xem phần [Giới hạn v0.1](#giới-hạn-v01).
 
 ## Yêu cầu
 
 - Python 3.11 trở lên
-- Không cần cài thư viện ngoài cho v0.1
+- Không cần cài thư viện ngoài
 - Windows, macOS hoặc Linux
 
-Kiểm tra Python trên Windows:
+Kiểm tra Python:
 
-```powershell
+```bash
 python --version
 ```
 
-Nếu lệnh `python` không chạy, thử:
+Trên Windows, nếu `python` không chạy hoặc trỏ tới Python 2, dùng `py -3` thay cho `python` trong các lệnh bên dưới.
 
-```powershell
-py --version
+## Cài đặt
+
+```bash
+git clone https://github.com/TaiNguyenVan/agent-team-framework.git
+cd agent-team-framework
 ```
+
+Không có bước build hay cài dependency.
 
 ## Chạy nhanh bằng mock mode
 
@@ -44,132 +56,180 @@ Mock mode không gọi AI thật. Nó dùng để kiểm tra workflow, dashboard
 ### Windows PowerShell
 
 ```powershell
-cd agent-team-framework
 $env:AGENT_MOCK = "1"
 python main.py
 ```
 
-Mở trình duyệt:
-
-```text
-http://127.0.0.1:8765/
-```
-
-Nhập một yêu cầu rồi bấm **Run agent team**. Khi Developer muốn ghi file demo, dashboard sẽ hiện thẻ approval. Bấm **Approve** để workflow chạy tiếp.
-
 ### macOS/Linux
 
 ```bash
-cd agent-team-framework
 AGENT_MOCK=1 python3 main.py
 ```
 
-## Chạy với endpoint công ty kiểu OpenAI
+Mở trình duyệt tại `http://127.0.0.1:8765/`, nhập một yêu cầu, chọn workflow rồi bấm **Run agent team**. Khi Developer muốn ghi file demo, dashboard sẽ hiện thẻ approval. Bấm **Approve** để workflow chạy tiếp.
 
-Chỉ làm bước này trên máy/mạng công ty và khi chính sách công ty cho phép.
+Chạy lệnh từ thư mục gốc của repo, vì workspace mặc định (`workspace-demo`) và database (`data/agent-team.db`) là đường dẫn tương đối.
+
+## Chạy với một endpoint AI tương thích OpenAI
+
+Đặt base URL, model và API key qua biến môi trường. Không ghi key vào code, README, Git hoặc dashboard.
 
 ### Windows PowerShell
 
 ```powershell
-cd agent-team-framework
-
 $env:AGENT_MOCK = "0"
-$env:COMPANY_AI_BASE_URL = "http://SERVER:PORT/v1"
-$env:COMPANY_AI_MODEL = "MODEL_ID_TRONG_CONFIG_VSCODE"
+$env:AI_BASE_URL = "https://your-endpoint.example.com/v1"
+$env:AI_MODEL = "your-model-id"
 
-$secureKey = Read-Host "Company AI API key" -AsSecureString
-$env:COMPANY_AI_API_KEY = [System.Net.NetworkCredential]::new("", $secureKey).Password
+$secureKey = Read-Host "AI API key" -AsSecureString
+$env:AI_API_KEY = [System.Net.NetworkCredential]::new("", $secureKey).Password
 
 $env:AGENT_WORKSPACE = "workspace-demo"
 python main.py
 ```
 
-Lưu ý về `COMPANY_AI_BASE_URL`:
-
-- Nếu config VS Code đang dùng `http://SERVER:PORT/v1`, giữ nguyên.
-- Nếu config đang dùng `http://SERVER:PORT/v1/chat/completions`, bỏ phần `/chat/completions`.
-- Nếu config đang dùng `http://SERVER:PORT` và lỗi 404, thử thêm `/v1`.
-- Không ghi key vào code, README, Git hoặc dashboard.
-
-Sau khi dùng xong:
+Xóa key khỏi phiên làm việc sau khi dùng xong:
 
 ```powershell
-Remove-Item Env:COMPANY_AI_API_KEY
+Remove-Item Env:AI_API_KEY
 ```
+
+### macOS/Linux
+
+```bash
+export AGENT_MOCK=0
+export AI_BASE_URL="https://your-endpoint.example.com/v1"
+export AI_MODEL="your-model-id"
+read -rs AI_API_KEY && export AI_API_KEY
+
+python3 main.py
+```
+
+Lưu ý về `AI_BASE_URL`:
+
+- Base URL thường kết thúc bằng `/v1`; provider tự thêm `/chat/completions`.
+- Nếu bạn dán cả `.../v1/chat/completions`, phần `/chat/completions` sẽ được bỏ tự động.
+- Nếu gặp lỗi 404 với `https://HOST:PORT`, thử thêm `/v1`.
+- Dùng `https://` khi endpoint hỗ trợ, vì key và prompt (gồm code trong workspace) đi qua mạng.
+
+## Cấu hình
+
+Mọi cấu hình đến từ biến môi trường; file `.env` không được tự đọc.
+
+| Biến | Mặc định | Ý nghĩa |
+|---|---|---|
+| `AGENT_MOCK` | Tự suy ra | `1` dùng mock, `0` gọi AI thật. Mặc định là mock, trừ khi đã đặt cả base URL và API key |
+| `AI_BASE_URL` | Rỗng | Base URL của endpoint tương thích OpenAI |
+| `AI_API_KEY` | Rỗng | API key, chỉ đặt trong shell hoặc secret store |
+| `AI_MODEL` | `deepseek-coder` | Model ID gửi tới endpoint |
+| `AGENT_HOST` | `127.0.0.1` | Địa chỉ server. Chỉ chấp nhận loopback (`127.0.0.1`, `localhost`, `::1`) |
+| `AGENT_PORT` | `8765` | Cổng dashboard/API |
+| `AGENT_WORKSPACE` | `workspace-demo` | Thư mục agent được phép đọc/ghi |
+| `AGENT_DB` | `data/agent-team.db` | File SQLite |
+| `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự từ chối |
+| `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng gọi tool tối đa cho một agent |
+| `AGENT_REQUEST_TIMEOUT` | `180` | Timeout một request tới AI, tính bằng giây |
+
+Chi tiết: [`docs/configuration.md`](docs/configuration.md)
+
+## Workflow
+
+| Workflow | Agent tham gia | Kết quả |
+|---|---|---|
+| `feature` (mặc định) | Toàn bộ team, từ PO tới QA | Đánh giá go/no-go của QA |
+| `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Nguyên nhân gốc, bản sửa, test hồi quy |
+| `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Danh sách vấn đề theo mức độ và kết luận review |
+
+Workflow `code-review` chỉ đọc và cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
 
 ## Chạy test
 
-```powershell
+```bash
 python -m unittest discover -s tests -v
 ```
 
-Test hiện tại kiểm tra:
+Chạy một test:
 
-- Cấu trúc team và quan hệ primary/subagent
-- Chặn path traversal ra ngoài workspace
-- Ghi file phải qua approval
-- Mock workflow chạy hết pipeline sau khi được phê duyệt
+```bash
+python -m unittest tests.test_framework.ToolTests.test_path_traversal_is_blocked
+```
+
+Test kiểm tra cấu trúc team và workflow, giới hạn workspace (path traversal, symlink, thư mục `.git`), approval, bảo vệ API local (host, origin, content type), tool git, và chạy hết các workflow ở mock mode.
+
+### CI
+
+GitHub Actions chạy toàn bộ test trên Ubuntu và Windows với Python 3.11 và 3.12 cho mỗi push và pull request vào `main`. CI luôn dùng mock mode và không cần secret nào. Xem [`.github/workflows/tests.yml`](.github/workflows/tests.yml).
 
 ## API nhanh
 
 Health check:
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8765/health
+```bash
+curl http://127.0.0.1:8765/health
 ```
 
-Danh sách agent:
+Danh sách agent và workflow:
 
-```powershell
-Invoke-RestMethod http://127.0.0.1:8765/api/agents
+```bash
+curl http://127.0.0.1:8765/api/agents
+curl http://127.0.0.1:8765/api/workflows
 ```
 
-Tạo run:
+Tạo run (mọi POST phải gửi `Content-Type: application/json`):
 
-```powershell
-$body = @{ task = "Thêm tính năng health check và viết test" } | ConvertTo-Json
-Invoke-RestMethod `
-  -Method Post `
-  -Uri http://127.0.0.1:8765/api/runs `
-  -ContentType "application/json" `
-  -Body $body
+```bash
+curl -X POST http://127.0.0.1:8765/api/runs \
+  -H "Content-Type: application/json" \
+  -d '{"task": "Thêm tính năng health check và viết test", "workflow": "feature"}'
 ```
 
-Tài liệu API đầy đủ: [`docs/api.md`](docs/api.md)  
-OpenAPI JSON khi server đang chạy: `http://127.0.0.1:8765/openapi.json`  
-Trang tài liệu local: `http://127.0.0.1:8765/docs`
+PowerShell:
+
+```powershell
+$body = @{ task = "Thêm tính năng health check và viết test"; workflow = "feature" } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/runs -ContentType "application/json" -Body $body
+```
+
+Các endpoint khác: `GET /api/runs`, `GET /api/runs/{id}`, `GET /api/runs/{id}/events`, `GET /api/runs/{id}/stream` (SSE), `POST /api/runs/{id}/approve`, `POST /api/runs/{id}/cancel`.
+
+- Tài liệu API đầy đủ: [`docs/api.md`](docs/api.md)
+- OpenAPI JSON khi server đang chạy: `http://127.0.0.1:8765/openapi.json`
+- Trang tài liệu local: `http://127.0.0.1:8765/docs`
 
 ## Cấu trúc thư mục
 
 ```text
 agent-team-framework/
-├── main.py
-├── README.md
-├── .env.example
+├── main.py                 # Điểm khởi động server
 ├── app/
-│   ├── agents.py       # Định nghĩa team
-│   ├── workflows.py    # Workflow: feature, bugfix, code-review
-│   ├── config.py       # Đọc cấu hình từ biến môi trường
-│   ├── provider.py     # Mock provider + OpenAI-compatible provider
-│   ├── tools.py        # Tool file/shell có sandbox và approval
-│   ├── store.py        # SQLite: runs/events/approvals
-│   ├── workflow.py     # Điều phối agent team
-│   ├── server.py       # HTTP API + SSE + phục vụ dashboard/docs
-│   ├── dashboard.py    # Dashboard HTML/CSS/JS tối thiểu
-│   └── openapi.py      # OpenAPI description
-├── docs/
-│   ├── architecture.md
-│   ├── agent-team.md
-│   ├── api.md
-│   ├── code-guide.md
-│   ├── configuration.md
-│   ├── security.md
-│   └── roadmap.md
+│   ├── agents.py           # Định nghĩa team và quan hệ primary/subagent
+│   ├── workflows.py        # Workflow: feature, bugfix, code-review
+│   ├── workflow.py         # Điều phối agent, vòng gọi tool, approval
+│   ├── config.py           # Đọc cấu hình từ biến môi trường
+│   ├── provider.py         # Mock provider + provider tương thích OpenAI
+│   ├── tools.py            # Tool file/shell/git có giới hạn workspace và approval
+│   ├── store.py            # SQLite: runs/events/approvals
+│   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs
+│   ├── dashboard.py        # Dashboard HTML/CSS/JS tối thiểu
+│   └── openapi.py          # Mô tả OpenAPI
+├── docs/                   # Kiến trúc, team, API, code, cấu hình, bảo mật, roadmap
 ├── tests/
 │   └── test_framework.py
-└── workspace-demo/
-    └── README.md
+├── workspace-demo/         # Workspace mặc định cho agent
+├── .github/workflows/
+│   └── tests.yml           # CI
+├── LICENSE
+└── README.md
 ```
+
+## Bảo mật
+
+- API không có xác thực, nên server chỉ chạy trên địa chỉ loopback và từ chối request có `Host` hoặc `Origin` không phải local, cũng như POST không phải JSON. Không mở server ra mạng khi chưa thêm xác thực.
+- Agent chỉ đọc/ghi trong `AGENT_WORKSPACE`; symlink trỏ ra ngoài và đường dẫn trong `.git/` bị chặn.
+- `write_file` và `run_command` luôn chờ người dùng phê duyệt. `run_command` không có sandbox nào khác ngoài bước phê duyệt, nên chỉ trỏ `AGENT_WORKSPACE` tới một project thật khi đã hiểu rõ luồng này.
+- API key chỉ đọc từ biến môi trường, không ghi vào database, event log hay dashboard.
+
+Chi tiết: [`docs/security.md`](docs/security.md)
 
 ## Tài liệu
 
@@ -183,10 +243,14 @@ agent-team-framework/
 
 ## Giới hạn v0.1
 
-- Workflow tuần tự, chưa chạy song song. Người dùng chọn workflow (`feature`, `bugfix`, `code-review`); chưa tự chọn theo yêu cầu.
-- Chưa nối MCP và skill thật.
-- Chưa có profile Company/Home hoàn chỉnh; v0.1 ưu tiên endpoint công ty kiểu OpenAI và mock mode.
-- Chưa stream token từ model; dashboard nhận event theo polling, API có SSE cho event.
-- Developer/tester dùng tool cơ bản; chưa có patch/diff editor chuyên nghiệp.
-- Chưa có authentication cho API vì server mặc định chỉ bind `127.0.0.1`. Không mở server ra mạng khi chưa thêm auth và chính sách truy cập.
-- Context handoff giữa agent còn đơn giản, chưa có memory dài hạn/RAG.
+- Workflow chạy tuần tự, chưa song song. Người dùng tự chọn workflow; hệ thống chưa tự chọn theo yêu cầu.
+- Chưa nối MCP và skill.
+- Mới có mock mode và một provider tương thích OpenAI; chưa có provider khác hay profile cấu hình riêng.
+- Chưa stream token từ model; dashboard nhận event bằng polling, API có SSE cho event.
+- Developer/Tester dùng tool cơ bản; chưa có công cụ sửa patch/diff chuyên dụng.
+- Trạng thái agent, cờ hủy và approval đang chờ chỉ nằm trong bộ nhớ; run đang chạy không được khôi phục sau khi khởi động lại server.
+- Context chuyển giữa các agent còn đơn giản, chưa có memory dài hạn hay RAG.
+
+## License
+
+Phát hành theo giấy phép [MIT](LICENSE).
