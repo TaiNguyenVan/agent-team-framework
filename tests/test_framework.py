@@ -170,6 +170,13 @@ class ServerTests(unittest.TestCase):
              "Host": f"localhost:{self.port}"},
         )
         self.assertEqual(status, 201, run)
+        # Let the run thread finish before tearDown deletes the temp folder:
+        # on Windows a SQLite file that is still open cannot be removed.
+        self.assertEqual(wait_for_run(self.manager, run["id"])["status"], "completed")
+        for thread in threading.enumerate():
+            if thread.name == f"agent-run-{run['id']}":
+                thread.join(timeout=10)
+                self.assertFalse(thread.is_alive())
 
     def test_foreign_host_is_refused(self):
         # DNS rebinding: the browser sends the attacker's host name.

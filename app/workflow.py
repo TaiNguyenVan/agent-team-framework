@@ -69,7 +69,10 @@ class WorkflowManager:
                 for agent_id in AGENT_BY_ID
             }
         thread = threading.Thread(
-            target=self._run_workflow, args=(run_id, task, definition, target), daemon=True
+            target=self._run_workflow,
+            args=(run_id, task, definition, target),
+            name=f"agent-run-{run_id}",
+            daemon=True,
         )
         thread.start()
         return self.get_run_detail(run_id)  # type: ignore[return-value]
