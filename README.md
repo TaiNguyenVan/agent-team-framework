@@ -22,7 +22,9 @@ Mục tiêu của version này là một hệ **chạy được ngay**, dễ đ�
 - Provider tương thích OpenAI (`/v1/chat/completions`) để nối với bất kỳ endpoint nào hỗ trợ chuẩn này
 - Tool đọc, tìm, ghi file và chạy lệnh trong một workspace giới hạn; ghi file và chạy lệnh phải được phê duyệt
 - Tool git chỉ đọc (`git_diff`, `git_log`, `git_show`) cho workflow review
-- SQLite lưu run, event và approval
+- SQLite lưu run, event, approval và checkpoint sau mỗi agent
+- Retry có giãn cách khi gọi model lỗi tạm thời; run lỗi, bị hủy hoặc bị ngắt do restart server có thể Resume từ bước chưa xong, giữ nguyên các bước đã duyệt
+- Streaming từ model và heartbeat: dashboard hiện "tín hiệu cuối N giây trước" và cảnh báo khi agent có thể bị treo
 
 > Đây là **khung v0.1**, chưa phải sản phẩm hoàn thiện. Xem phần [Giới hạn v0.1](#giới-hạn-v01).
 
@@ -128,7 +130,12 @@ Mọi cấu hình đến từ biến môi trường; file `.env` không được
 | `AGENT_DB` | `data/agent-team.db` | File SQLite |
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự từ chối |
 | `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng gọi tool tối đa cho một agent |
-| `AGENT_REQUEST_TIMEOUT` | `180` | Timeout một request tới AI, tính bằng giây |
+| `AGENT_REQUEST_TIMEOUT` | `180` | Số giây tối đa không nhận được dữ liệu nào từ AI. Khi streaming, tính từ lần cuối nhận dữ liệu chứ không phải tổng thời gian; khi không streaming, cả câu trả lời phải về trong thời gian này |
+| `AGENT_STREAM` | `1` | Yêu cầu endpoint stream câu trả lời. Endpoint không hỗ trợ thì tự gọi lại không streaming. `0` để tắt |
+| `AGENT_MAX_RETRIES` | `3` | Số lần thử lại khi gọi model lỗi tạm thời (lỗi mạng, timeout, HTTP 408, 429, 5xx). `0` là không thử lại |
+| `AGENT_RETRY_BASE_DELAY` | `2` | Số giây chờ trước lần thử lại đầu, tăng gấp đôi mỗi lần, có jitter |
+| `AGENT_RETRY_MAX_DELAY` | `60` | Số giây chờ tối đa giữa hai lần thử lại |
+| `AGENT_STUCK_AFTER` | `90` | Dashboard cảnh báo agent có thể bị treo khi không nhận được dữ liệu từ model quá số giây này |
 | `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
 
 Chi tiết: [`docs/configuration.md`](docs/configuration.md)
@@ -248,9 +255,10 @@ Chi tiết: [`docs/security.md`](docs/security.md)
 - Workflow chạy tuần tự, chưa song song. Người dùng tự chọn workflow; hệ thống chưa tự chọn theo yêu cầu.
 - Chưa nối MCP và skill.
 - Mới có mock mode và một provider tương thích OpenAI; chưa có provider khác hay profile cấu hình riêng.
-- Chưa stream token từ model; dashboard nhận event bằng polling, API có SSE cho event.
+- Dashboard nhận event bằng polling, API có SSE cho event. Text model đang stream chưa hiện trên dashboard, chỉ hiện số ký tự đã nhận.
 - Developer/Tester dùng tool cơ bản; chưa có công cụ sửa patch/diff chuyên dụng.
-- Trạng thái agent, cờ hủy và approval đang chờ chỉ nằm trong bộ nhớ; run đang chạy không được khôi phục sau khi khởi động lại server.
+- Resume chạy lại bước chưa xong từ đầu bước đó; chưa chạy tiếp được từ giữa một bước (ví dụ Developer đã làm được một nửa). Approval của bước đó sẽ được hỏi lại.
+- Run không tự chạy tiếp sau khi khởi động lại server; nó chuyển sang `interrupted` và chờ người dùng bấm Resume.
 - Context chuyển giữa các agent còn đơn giản, chưa có memory dài hạn hay RAG.
 
 ## License

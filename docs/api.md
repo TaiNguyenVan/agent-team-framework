@@ -36,7 +36,11 @@ Response mẫu:
   "base_url_configured": false,
   "api_key_configured": false,
   "workspace": "workspace-demo",
-  "max_run_tokens": 0
+  "max_run_tokens": 0,
+  "stream": true,
+  "request_timeout_seconds": 180,
+  "max_retries": 3,
+  "stuck_after_seconds": 90
 }
 ```
 
@@ -158,14 +162,19 @@ Các trường chính:
 |---|---|
 | `id` | Mã run |
 | `task` | Yêu cầu ban đầu |
-| `status` | `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled` |
+| `status` | `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled`, `interrupted` (server dừng khi run đang chạy) |
 | `result` | Output QA cuối cùng khi hoàn thành |
 | `error` | Lỗi nếu run thất bại/bị hủy |
 | `events` | Toàn bộ event theo thứ tự |
 | `approvals` | Toàn bộ approval của run |
-| `agent_status` | Trạng thái từng agent trong bộ nhớ |
+| `agent_status` | Trạng thái từng agent. Run không chạy trong process hiện tại thì suy ra từ checkpoint |
 | `agents` | Cây agent để dashboard render |
 | `token_usage` | Số token theo từng agent và tổng của run, xem bên dưới |
+| `checkpoints` | Các bước đã xong: `step_index`, `agent_id`, `created_at` |
+| `resumable` | `true` nếu run có thể Resume ngay |
+| `resume_from` | Agent mà Resume sẽ chạy tiếp, hoặc `null` |
+| `activity` | Agent đang chạy đang làm gì và lần cuối có tín hiệu, xem bên dưới |
+| `stuck_after_seconds` | Ngưỡng cảnh báo treo (`AGENT_STUCK_AFTER`) |
 
 Trả `404` nếu không tìm thấy run.
 
@@ -198,6 +207,33 @@ Trả `404` nếu không tìm thấy run.
 - Khi endpoint không trả `usage`, và luôn luôn ở mock mode, số token được ước tính khoảng 4 ký tự một token. Khi đó `estimated` là `true` và dashboard ghi "(ước tính)".
 - `model_calls` là số lần gọi model của agent đó, kể cả các vòng tool call.
 - Agent đã xong được tính từ event `AGENT_FINISHED`, nên tổng vẫn còn sau khi restart server. Agent đang chạy được cập nhật sau mỗi lần gọi model.
+
+### Activity
+
+`activity` chỉ có agent đang chạy:
+
+```json
+{
+  "developer": {
+    "phase": "model",
+    "tool": null,
+    "attempt": 1,
+    "streaming": true,
+    "received_chars": 1834,
+    "phase_started_at": "2026-12-22T10:00:00+00:00",
+    "phase_seconds": 42.5,
+    "last_activity_at": "2026-12-22T10:00:41+00:00",
+    "seconds_since_activity": 1.2,
+    "retry_at": null,
+    "stuck": false
+  }
+}
+```
+
+- `phase`: `model` (đang chờ hoặc đang nhận câu trả lời), `retry_wait` (gọi model lỗi, chờ thử lại lúc `retry_at`), `tool` (đang chạy `tool`), `approval` (chờ duyệt `tool`).
+- `streaming`: `true` nếu câu trả lời đang được stream, `false` nếu endpoint không stream, `null` khi chưa nhận gì.
+- `received_chars`: số ký tự đã nhận trong lần gọi này, gồm text trả lời, text suy nghĩ và tham số tool call.
+- `stuck`: `true` khi `phase` là `model` và không nhận được dữ liệu nào trong `stuck_after_seconds` giây. Chờ duyệt hay chạy tool không bao giờ là `stuck`.
 
 ## GET /api/runs/{run_id}/events
 
@@ -241,7 +277,7 @@ event: AGENT_STARTED
 data: {"id":1,"type":"AGENT_STARTED","agent_id":"po"}
 ```
 
-Stream kết thúc khi run ở trạng thái `completed`, `failed` hoặc `cancelled` và đã gửi hết event.
+Stream kết thúc khi run ở trạng thái `completed`, `failed`, `cancelled` hoặc `interrupted` và đã gửi hết event. Sau khi Resume, mở stream mới để theo dõi tiếp.
 
 ## POST /api/runs/{run_id}/approve
 
@@ -273,6 +309,24 @@ Yêu cầu hủy run.
 
 Việc hủy là cooperative: workflow kiểm tra cờ hủy giữa các stage/tool step và trong lúc chờ approval. Một HTTP request tới AI đang chờ response có thể cần tới timeout mới dừng hẳn.
 
+## POST /api/runs/{run_id}/resume
+
+Chạy tiếp một run `failed`, `cancelled` hoặc `interrupted` từ bước đầu tiên chưa xong.
+
+```http
+POST /api/runs/{run_id}/resume
+Content-Type: application/json
+
+{}
+```
+
+- Output của các bước đã xong được lấy từ checkpoint và gửi cho các agent sau như lần chạy đầu. Các bước này không gọi model lại và approval của chúng không bị hỏi lại.
+- Bước chưa xong chạy lại từ đầu bước đó. Tool call và approval của lần chạy dở không được phát lại, nên nếu agent yêu cầu lại `write_file` hay `run_command` thì sẽ có approval mới. Approval còn treo từ lần trước được chuyển sang `rejected`.
+- Token đã dùng trước đó vẫn được tính vào `AGENT_MAX_RUN_TOKENS`. Run dừng vì chạm giới hạn này sẽ dừng lại ngay nếu Resume mà không tăng giới hạn.
+- Có event `RUN_RESUMED` với `data.from_step`, `data.reused_agents` và `data.resume_count`.
+
+Response `200`: run detail. `404` nếu không có run. `409` nếu run đang chạy, đã `completed`, workflow của nó không còn, hoặc mọi bước đã xong.
+
 ## GET /openapi.json
 
 Trả OpenAPI 3.1 description của API.
@@ -295,7 +349,10 @@ http://127.0.0.1:8765/docs/architecture.md
 |---|---|
 | `RUN_STARTED` | Run bắt đầu |
 | `RUN_FINISHED` | Run hoàn thành, `data.usage` chứa tổng token của run |
-| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn |
+| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn. Khi lỗi từ model, `data.reason` là `provider_error`, kèm `data.retryable` và `data.status` (mã HTTP nếu có) |
+| `RUN_INTERRUPTED` | Server khởi động lại thấy run còn dở, chuyển nó sang `interrupted`. `data.previous_status`, `data.expired_approvals` |
+| `RUN_RESUMED` | Run được Resume, xem `POST /api/runs/{run_id}/resume` |
+| `MODEL_CALL_RETRY` | Gọi model lỗi tạm thời, sẽ thử lại. `data.attempt`, `data.max_attempts`, `data.delay_seconds`, `data.error`, `data.status`, `data.retry_after` |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
 | `AGENT_STARTED` | Agent bắt đầu stage |
@@ -322,4 +379,5 @@ Mã trạng thái:
 - `400`: request không hợp lệ hoặc body quá 1 MB
 - `403`: request không đến từ local hoặc từ dashboard (Host/Origin sai, `POST` không phải JSON)
 - `404`: không tìm thấy run/approval/document/route
+- `409`: run không Resume được ở trạng thái hiện tại
 - `500`: lỗi nội bộ

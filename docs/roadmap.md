@@ -19,7 +19,8 @@
 
 Mục tiêu: dùng hằng ngày ở công ty một cách an toàn.
 
-- Kiểm chứng endpoint DeepSeek: chat, streaming, tool calling, context limit.
+- Kiểm chứng endpoint DeepSeek: chat, streaming, tool calling, context limit. (Provider đã hỗ trợ streaming và tự quay về không streaming; còn cần thử trên endpoint thật.)
+- Retry khi gọi model lỗi tạm thời. (Đã có.)
 - Thêm cấu hình profile Company rõ ràng.
 - Chặn đọc file secret mặc định. (Đã có cho tool file và git tool.)
 - Allowlist lệnh build/test thường dùng.
@@ -38,7 +39,7 @@ Mục tiêu: thay dashboard tối thiểu bằng Agent Tree Dashboard đã chố
 - Agent tree có đường nối primary/subagent.
 - Inspector cho từng agent: output, tool call, shared state.
 - Approval card rõ payload và rủi ro.
-- Session tabs, pause/stop/new task.
+- Session tabs, pause/stop/new task. (Đã có danh sách run gần đây, Resume, heartbeat và cảnh báo treo.)
 - Log/output cuộn trong panel, toàn trang vừa một màn hình desktop.
 
 ## v0.4 — Home profile
@@ -74,7 +75,8 @@ Còn lại:
 
 - Authentication nếu mở API ngoài localhost.
 - Audit log đầy đủ.
-- Khôi phục run sau restart.
+- Khôi phục run sau restart. (Đã có Resume theo bước: run dở chuyển sang `interrupted`, Resume chạy tiếp từ bước chưa xong.)
+- Chạy tiếp từ giữa một bước, xem `docs/architecture.md`.
 - Quản lý session/project/profile.
 - Báo cáo token, thời gian, chi phí và chất lượng.
 - Bộ test tích hợp với provider giả lập tool calling.

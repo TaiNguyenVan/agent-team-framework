@@ -833,5 +833,695 @@ class RunTokenLimitTests(unittest.TestCase):
             self.assertEqual(Settings.from_env().max_run_tokens, 0)
 
 
+class FakeHTTPResponse:
+    """Stands in for urlopen's response: a body or SSE lines, plus headers."""
+
+    def __init__(self, body=b"", content_type="application/json", lines=None):
+        self.body = body
+        self.lines = lines
+        self.headers = {"Content-Type": content_type}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+    def __iter__(self):
+        return iter(self.lines or [])
+
+
+def sse(*chunks, done=True):
+    lines = []
+    for chunk in chunks:
+        lines.append(f"data: {json.dumps(chunk)}\n".encode("utf-8"))
+        lines.append(b"\n")
+    if done:
+        lines += [b"data: [DONE]\n", b"\n"]
+    return lines
+
+
+def http_error(code, headers=None, body=b"{}"):
+    import email.message
+    import io
+    import urllib.error
+
+    message = email.message.Message()
+    for key, value in (headers or {}).items():
+        message[key] = value
+    return urllib.error.HTTPError("http://x/v1/chat/completions", code, "err", message, io.BytesIO(body))
+
+
+def agent_of(messages):
+    import re
+
+    system = next((m.get("content", "") for m in messages if m.get("role") == "system"), "")
+    match = re.search(r"\[agent:([a-z0-9-]+)\]", system)
+    return match.group(1) if match else "agent"
+
+
+class RetryPolicyTests(unittest.TestCase):
+    def test_retryable_statuses(self):
+        from app.retry import is_retryable_status
+
+        for code in (408, 429, 500, 502, 503, 504, 520):
+            self.assertTrue(is_retryable_status(code), code)
+        for code in (400, 401, 403, 404, 422, 501, 505):
+            self.assertFalse(is_retryable_status(code), code)
+
+    def test_retry_after_seconds_and_date(self):
+        from datetime import datetime, timezone
+        from app.retry import parse_retry_after
+
+        self.assertEqual(parse_retry_after("7"), 7.0)
+        self.assertEqual(parse_retry_after("-3"), 0.0)
+        self.assertIsNone(parse_retry_after(None))
+        self.assertIsNone(parse_retry_after("soon"))
+        now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(parse_retry_after("Thu, 01 Jan 2026 12:00:30 GMT", now=now), 30.0)
+
+    def test_backoff_grows_with_jitter_and_is_capped(self):
+        import random
+        from app.retry import backoff_delay
+
+        rng = random.Random(1)
+        for attempt, ceiling in ((1, 2), (2, 4), (3, 8), (10, 60)):
+            delay = backoff_delay(attempt, base=2, cap=60, rng=rng)
+            self.assertGreaterEqual(delay, ceiling / 2)
+            self.assertLessEqual(delay, ceiling)
+        self.assertEqual(backoff_delay(3, base=0, cap=60), 0.0)
+
+    def test_retry_after_is_followed_unless_too_long(self):
+        from app.retry import MAX_RETRY_AFTER_SECONDS, retry_delay
+
+        self.assertEqual(retry_delay(1, 2, 60, retry_after=45), 45)
+        self.assertIsNone(retry_delay(1, 2, 60, retry_after=MAX_RETRY_AFTER_SECONDS + 1))
+
+
+class ProviderErrorTests(unittest.TestCase):
+    def _provider(self, stream=False):
+        from app.provider import OpenAICompatibleProvider
+
+        return OpenAICompatibleProvider(Settings(
+            mock=False, base_url="http://127.0.0.1:1/v1", api_key="k", stream=stream,
+        ))
+
+    def _error(self, side_effect, stream=False):
+        from app.provider import ProviderError
+
+        with mock.patch("urllib.request.urlopen", side_effect=side_effect):
+            with self.assertRaises(ProviderError) as ctx:
+                self._provider(stream).chat([{"role": "user", "content": "hi"}])
+        return ctx.exception
+
+    def test_429_is_retryable_and_keeps_retry_after(self):
+        exc = self._error(http_error(429, {"Retry-After": "7"}))
+        self.assertTrue(exc.retryable)
+        self.assertEqual(exc.status, 429)
+        self.assertEqual(exc.retry_after, 7.0)
+
+    def test_5xx_is_retryable_and_400_is_not(self):
+        self.assertTrue(self._error(http_error(503)).retryable)
+        exc = self._error(http_error(400))
+        self.assertFalse(exc.retryable)
+        self.assertEqual(exc.status, 400)
+
+    def test_network_errors_and_timeouts_are_retryable(self):
+        import urllib.error
+
+        self.assertTrue(self._error(urllib.error.URLError("refused")).retryable)
+        exc = self._error(socket.timeout("timed out"))
+        self.assertTrue(exc.retryable)
+        self.assertIn("AGENT_REQUEST_TIMEOUT", str(exc))
+        self.assertTrue(self._error(ConnectionResetError("reset")).retryable)
+
+
+class StreamingProviderTests(unittest.TestCase):
+    def _provider(self, **settings):
+        from app.provider import OpenAICompatibleProvider
+
+        defaults = {"mock": False, "base_url": "http://127.0.0.1:1/v1", "api_key": "k"}
+        defaults.update(settings)
+        return OpenAICompatibleProvider(Settings(**defaults))
+
+    def test_stream_is_assembled_with_tool_calls_and_usage(self):
+        lines = [b": keep-alive\n", b"\n"] + sse(
+            {"choices": [{"delta": {"reasoning_content": "thinking"}}]},
+            {"choices": [{"delta": {"content": "Hel"}}]},
+            {"choices": [{"delta": {"content": "lo", "tool_calls": [
+                {"index": 0, "id": "call_a", "function": {"name": "read_file", "arguments": "{\"pa"}}
+            ]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "th\": \"a.txt\"}"}}
+            ]}, "finish_reason": "tool_calls"}]},
+            {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 5}},
+        )
+        activity = []
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["payload"] = json.loads(request.data)
+            captured["timeout"] = timeout
+            return FakeHTTPResponse(content_type="text/event-stream", lines=lines)
+
+        provider = self._provider(request_timeout_seconds=42)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result = provider.chat(
+                [{"role": "user", "content": "hi"}],
+                on_activity=lambda chars, streaming: activity.append((chars, streaming)),
+            )
+        self.assertTrue(captured["payload"]["stream"])
+        self.assertEqual(captured["payload"]["stream_options"], {"include_usage": True})
+        self.assertEqual(captured["timeout"], 42)
+        self.assertEqual(result.content, "Hello")
+        self.assertEqual(result.tool_calls, [{
+            "id": "call_a", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\": \"a.txt\"}"},
+        }])
+        self.assertEqual(result.usage, {"input_tokens": 12, "output_tokens": 5, "estimated": False})
+        self.assertTrue(all(streaming for _, streaming in activity))
+        # Keep-alives and reasoning text count as activity too.
+        self.assertGreater(len(activity), 5)
+        self.assertEqual(sum(chars for chars, _ in activity), len("thinking") + len("Hello") + len("{\"path\": \"a.txt\"}"))
+
+    def test_stream_cut_off_is_retryable(self):
+        from app.provider import ProviderError
+
+        lines = sse({"choices": [{"delta": {"content": "Hal"}}]}, done=False)
+        with mock.patch(
+            "urllib.request.urlopen",
+            return_value=FakeHTTPResponse(content_type="text/event-stream", lines=lines),
+        ):
+            with self.assertRaises(ProviderError) as ctx:
+                self._provider().chat([{"role": "user", "content": "hi"}])
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_server_that_ignores_stream_still_works(self):
+        body = json.dumps({"choices": [{"message": {"content": "plain"}}]}).encode()
+        with mock.patch("urllib.request.urlopen", return_value=FakeHTTPResponse(body)):
+            result = self._provider().chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(result.content, "plain")
+
+    def test_falls_back_to_non_streaming_when_refused(self):
+        body = json.dumps({"choices": [{"message": {"content": "plain"}}]}).encode()
+        payloads = []
+        responses = [http_error(400, body=b'{"error": "stream not supported"}'),
+                     FakeHTTPResponse(body), FakeHTTPResponse(body)]
+
+        def fake_urlopen(request, timeout):
+            payloads.append(json.loads(request.data))
+            response = responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        provider = self._provider()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self.assertEqual(provider.chat([{"role": "user", "content": "hi"}]).content, "plain")
+            self.assertEqual(provider.chat([{"role": "user", "content": "hi"}]).content, "plain")
+        self.assertEqual([p["stream"] for p in payloads], [True, False, False])
+
+    def test_stream_off_sends_no_stream(self):
+        body = json.dumps({"choices": [{"message": {"content": "plain"}}]}).encode()
+        payloads = []
+
+        def fake_urlopen(request, timeout):
+            payloads.append(json.loads(request.data))
+            return FakeHTTPResponse(body)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            self._provider(stream=False).chat([{"role": "user", "content": "hi"}])
+        self.assertFalse(payloads[0]["stream"])
+        self.assertNotIn("stream_options", payloads[0])
+
+
+class StreamingIdleTimeoutTests(unittest.TestCase):
+    """Against a real local server: the timeout counts silence, not duration."""
+
+    def _serve(self, gaps):
+        from http.server import BaseHTTPRequestHandler
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+                try:
+                    for gap in gaps:
+                        time.sleep(gap)
+                        chunk = {"choices": [{"delta": {"content": "x"}}]}
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        self.wfile.flush()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1]
+
+    def _chat(self, port):
+        from app.provider import OpenAICompatibleProvider
+
+        provider = OpenAICompatibleProvider(Settings(
+            mock=False, base_url=f"http://127.0.0.1:{port}/v1", api_key="k",
+            request_timeout_seconds=1,
+        ))
+        with mock.patch.dict(os.environ, {"no_proxy": "*", "NO_PROXY": "*"}):
+            return provider.chat([{"role": "user", "content": "hi"}])
+
+    def test_long_answer_that_keeps_arriving_does_not_time_out(self):
+        port = self._serve([0.4] * 6)  # 2.4 seconds in all, never 1 second silent
+        self.assertEqual(self._chat(port).content, "x" * 6)
+
+    def test_silence_longer_than_timeout_is_a_retryable_error(self):
+        from app.provider import ProviderError
+
+        port = self._serve([1.8])
+        with self.assertRaises(ProviderError) as ctx:
+            self._chat(port)
+        self.assertTrue(ctx.exception.retryable)
+        self.assertIn("No data", str(ctx.exception))
+
+
+class WorkflowRetryTests(unittest.TestCase):
+    def _manager(self, root: Path, **settings) -> WorkflowManager:
+        defaults = dict(
+            mock=True,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+            approval_timeout_seconds=10,
+            retry_base_delay_seconds=0,
+        )
+        defaults.update(settings)
+        return WorkflowManager(Settings(**defaults))
+
+    def _flaky(self, failures, **error):
+        from app.provider import ChatResult, ProviderError
+
+        class Flaky:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, messages, tools=None):
+                self.calls += 1
+                if self.calls <= failures:
+                    raise ProviderError("temporary trouble", **error)
+                return ChatResult(content="ok")
+
+        return Flaky()
+
+    def test_temporary_errors_are_retried_and_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            manager.provider = self._flaky(2, retryable=True, status=503)
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            retries = [e for e in detail["events"] if e["type"] == "MODEL_CALL_RETRY"]
+            self.assertEqual([e["data"]["attempt"] for e in retries], [1, 2])
+            self.assertEqual(retries[0]["data"]["status"], 503)
+            self.assertEqual(retries[0]["data"]["max_attempts"], 4)
+            self.assertEqual(manager.provider.calls, 2 + 5)
+
+    def test_permanent_error_is_not_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            manager.provider = self._flaky(99, retryable=False, status=400)
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "failed")
+            self.assertEqual(manager.provider.calls, 1)
+            self.assertFalse(any(e["type"] == "MODEL_CALL_RETRY" for e in detail["events"]))
+            error = [e for e in detail["events"] if e["type"] == "RUN_ERROR"][0]
+            self.assertEqual(error["data"]["reason"], "provider_error")
+            self.assertFalse(error["data"]["retryable"])
+            self.assertEqual(detail["agent_status"]["investigator"], "stopped")
+
+    def test_gives_up_after_max_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), max_retries=2)
+            manager.provider = self._flaky(99, retryable=True)
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "failed")
+            self.assertEqual(manager.provider.calls, 3)
+            self.assertIn("gave up after 3 attempts", detail["error"])
+            self.assertTrue(detail["resumable"])
+
+    def test_retry_after_from_server_is_used(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), retry_base_delay_seconds=30)
+            manager.provider = self._flaky(1, retryable=True, status=429, retry_after=0.05)
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            retry = [e for e in detail["events"] if e["type"] == "MODEL_CALL_RETRY"][0]
+            self.assertEqual(retry["data"]["delay_seconds"], 0.05)
+            self.assertEqual(retry["data"]["retry_after"], 0.05)
+
+    def test_cancel_stops_a_retry_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            manager.provider = self._flaky(1, retryable=True, retry_after=30)
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                activity = manager.get_run_detail(run["id"])["activity"]
+                if activity.get("investigator", {}).get("phase") == "retry_wait":
+                    break
+                time.sleep(0.02)
+            self.assertEqual(activity["investigator"]["phase"], "retry_wait")
+            started = time.time()
+            manager.cancel_run(run["id"])
+            detail = wait_for_run(manager, run["id"], timeout=5)
+            self.assertEqual(detail["status"], "cancelled")
+            self.assertLess(time.time() - started, 3)
+
+
+class ResumeTests(unittest.TestCase):
+    def _settings(self, root: Path, **extra) -> Settings:
+        settings = dict(
+            mock=True,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+            approval_timeout_seconds=10,
+            retry_base_delay_seconds=0,
+        )
+        settings.update(extra)
+        return Settings(**settings)
+
+    def _counting(self, fail_on=None, on_call=None):
+        from app.provider import MockProvider, ProviderError
+
+        class Counting(MockProvider):
+            def __init__(self):
+                self.calls = {}
+                self.failed = False
+
+            def chat(self, messages, tools=None, on_activity=None):
+                agent = agent_of(messages)
+                self.calls[agent] = self.calls.get(agent, 0) + 1
+                if on_call:
+                    on_call(agent)
+                if agent == fail_on and not self.failed:
+                    self.failed = True
+                    raise ProviderError("endpoint broke", retryable=False)
+                return super().chat(messages, tools, on_activity)
+
+        return Counting()
+
+    def test_failed_run_resumes_from_failed_step_without_redoing_earlier_ones(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            manager.provider = self._counting(fail_on="unit-test")
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "failed")
+            self.assertTrue(detail["resumable"])
+            self.assertEqual(detail["resume_from"], "unit-test")
+            self.assertEqual(
+                [cp["agent_id"] for cp in detail["checkpoints"]],
+                ["investigator", "analyzer", "developer"],
+            )
+            approvals_before = len(detail["approvals"])
+            self.assertEqual(approvals_before, 1)
+
+            resumed = manager.resume_run(run["id"])
+            self.assertFalse(resumed["resumable"])
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertIsNone(detail["error"])
+            calls = manager.provider.calls
+            # Earlier steps ran once; developer's two calls are not repeated.
+            self.assertEqual(calls["investigator"], 1)
+            self.assertEqual(calls["analyzer"], 1)
+            self.assertEqual(calls["developer"], 2)
+            self.assertEqual(calls["unit-test"], 2)
+            self.assertEqual(calls["qa"], 1)
+            # The approval given before the failure is not asked for again.
+            self.assertEqual(len(detail["approvals"]), approvals_before)
+            resumed_event = [e for e in detail["events"] if e["type"] == "RUN_RESUMED"][0]
+            self.assertEqual(
+                resumed_event["data"]["reused_agents"], ["investigator", "analyzer", "developer"]
+            )
+            self.assertEqual(resumed_event["data"]["from_step"], 3)
+            self.assertEqual(sum(e["type"] == "RUN_STARTED" for e in detail["events"]), 1)
+            self.assertEqual(len(detail["checkpoints"]), 5)
+            self.assertIn("qa output", detail["result"])
+            developer_cp = next(cp for cp in manager.store.list_checkpoints(run["id"])
+                                if cp["agent_id"] == "developer")
+            self.assertEqual(len(developer_cp["approvals"]), 1)
+
+    def test_cancelled_run_can_be_resumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+
+            def cancel_after_analyzer(agent):
+                if agent == "analyzer":
+                    with manager._lock:
+                        run_id = next(iter(manager._active))
+                    manager.cancel_run(run_id)
+
+            manager.provider = self._counting(on_call=cancel_after_analyzer)
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "cancelled")
+            self.assertEqual(detail["resume_from"], "developer")
+            manager.provider = self._counting()
+            manager.resume_run(run["id"])
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertNotIn("investigator", manager.provider.calls)
+            self.assertNotIn("analyzer", manager.provider.calls)
+
+    def test_completed_running_and_unknown_runs_are_not_resumed(self):
+        from app.workflow import RunNotResumable
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            self.assertIsNone(manager.resume_run("nope"))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"], approve=False, timeout=0.3)
+            self.assertIn(detail["status"], {"running", "waiting_approval", "queued"})
+            with self.assertRaises(RunNotResumable):
+                manager.resume_run(run["id"])
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            self.assertFalse(detail["resumable"])
+            with self.assertRaises(RunNotResumable):
+                manager.resume_run(run["id"])
+
+    def test_run_left_running_by_restart_is_interrupted_and_resumable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = self._settings(root)
+            # What a server stopped during the developer step leaves behind.
+            store = Store(settings.database)
+            run = store.create_run("Fix the crash", "bugfix")
+            run_id = run["id"]
+            store.update_run(run_id, status="waiting_approval")
+            store.add_event(run_id, "RUN_STARTED", "started")
+            for index, agent_id in enumerate(["investigator", "analyzer"]):
+                usage = {"input_tokens": 50, "output_tokens": 5, "total_tokens": 55,
+                         "model_calls": 1, "estimated": False}
+                store.add_event(run_id, "AGENT_FINISHED", "done", agent_id=agent_id,
+                                data={"output": f"{agent_id} said", "usage": usage})
+                store.save_checkpoint(run_id, index, agent_id, f"{agent_id} said", usage, [])
+            stale = store.create_approval(run_id, "developer", "write_file", {"path": "x"})
+
+            manager = WorkflowManager(settings)
+            detail = manager.get_run_detail(run_id)
+            self.assertEqual(detail["status"], "interrupted")
+            self.assertTrue(detail["resumable"])
+            self.assertEqual(detail["resume_from"], "developer")
+            self.assertEqual(detail["agent_status"]["investigator"], "done")
+            self.assertEqual(detail["agent_status"]["developer"], "idle")
+            self.assertEqual(detail["agent_status"]["po"], "skipped")
+            self.assertEqual(
+                {a["id"]: a["status"] for a in detail["approvals"]}[stale["id"]], "rejected"
+            )
+            interrupted = [e for e in detail["events"] if e["type"] == "RUN_INTERRUPTED"][0]
+            self.assertEqual(interrupted["data"]["previous_status"], "waiting_approval")
+
+            seen_prompts = {}
+            provider = self._counting()
+            original = provider.chat
+
+            def capture(messages, tools=None, on_activity=None):
+                seen_prompts.setdefault(agent_of(messages), messages[1]["content"])
+                return original(messages, tools, on_activity)
+
+            provider.chat = capture
+            manager.provider = provider
+            manager.resume_run(run_id)
+            detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(sorted(provider.calls), ["developer", "qa", "unit-test"])
+            # Reused outputs reach the next agents as before.
+            self.assertIn("investigator said", seen_prompts["developer"])
+            self.assertIn("analyzer said", seen_prompts["developer"])
+            # Token totals include the steps finished before the restart.
+            usage = detail["token_usage"]
+            self.assertEqual(usage["agents"]["investigator"]["total_tokens"], 55)
+            self.assertGreater(usage["total"]["total_tokens"], 110)
+
+    def test_resume_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            settings = self._settings(root, port=port)
+            manager = WorkflowManager(settings)
+            manager.provider = self._counting(fail_on="qa")
+            server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(manager, settings))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                def post(path):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    conn.request("POST", path, body="{}", headers={
+                        "Host": f"127.0.0.1:{port}", "Content-Type": "application/json"})
+                    response = conn.getresponse()
+                    data = json.loads(response.read() or b"{}")
+                    conn.close()
+                    return response.status, data
+
+                self.assertEqual(post("/api/runs/unknown/resume")[0], 404)
+                run = manager.create_run("Fix the crash", workflow="bugfix")
+                self.assertEqual(wait_for_run(manager, run["id"])["status"], "failed")
+                status, data = post(f"/api/runs/{run['id']}/resume")
+                self.assertEqual(status, 200, data)
+                self.assertEqual(wait_for_run(manager, run["id"])["status"], "completed")
+                status, data = post(f"/api/runs/{run['id']}/resume")
+                self.assertEqual(status, 409, data)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
+class HeartbeatTests(unittest.TestCase):
+    def _manager(self, root: Path, **extra) -> WorkflowManager:
+        settings = dict(
+            mock=True,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+            approval_timeout_seconds=10,
+            stuck_after_seconds=0.3,
+        )
+        settings.update(extra)
+        return WorkflowManager(Settings(**settings))
+
+    def _wait_activity(self, manager, run_id, agent_id, phase, timeout=5):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            activity = manager.get_run_detail(run_id)["activity"].get(agent_id)
+            if activity and activity["phase"] == phase:
+                return activity
+            time.sleep(0.02)
+        self.fail(f"{agent_id} never reached phase {phase}")
+
+    def test_silent_model_call_is_flagged_as_stuck(self):
+        from app.provider import ChatResult
+
+        release = threading.Event()
+
+        class SlowProvider:
+            def chat(self, messages, tools=None, on_activity=None):
+                on_activity(5, True)
+                release.wait(10)
+                return ChatResult(content="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            manager.provider = SlowProvider()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            try:
+                activity = self._wait_activity(manager, run["id"], "investigator", "model")
+                deadline = time.time() + 2
+                while time.time() < deadline and not activity["received_chars"]:
+                    activity = manager.get_run_detail(run["id"])["activity"]["investigator"]
+                    time.sleep(0.02)
+                self.assertTrue(activity["streaming"])
+                self.assertEqual(activity["received_chars"], 5)
+                self.assertFalse(activity["stuck"])
+                time.sleep(0.5)
+                detail = manager.get_run_detail(run["id"])
+                activity = detail["activity"]["investigator"]
+                self.assertTrue(activity["stuck"])
+                self.assertGreaterEqual(activity["seconds_since_activity"], 0.3)
+                self.assertEqual(detail["stuck_after_seconds"], 0.3)
+            finally:
+                release.set()
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["activity"], {})
+
+    def test_steady_stream_is_not_stuck(self):
+        from app.provider import ChatResult
+
+        release = threading.Event()
+
+        class ChattyProvider:
+            def chat(self, messages, tools=None, on_activity=None):
+                while not release.wait(0.05):
+                    on_activity(3, True)
+                return ChatResult(content="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            manager.provider = ChattyProvider()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            try:
+                self._wait_activity(manager, run["id"], "investigator", "model")
+                time.sleep(0.6)
+                activity = manager.get_run_detail(run["id"])["activity"]["investigator"]
+                self.assertFalse(activity["stuck"])
+                self.assertGreater(activity["received_chars"], 10)
+                self.assertGreater(activity["phase_seconds"], 0.5)
+            finally:
+                release.set()
+            self.assertEqual(wait_for_run(manager, run["id"])["status"], "completed")
+
+    def test_waiting_for_approval_is_not_stuck(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            self._wait_activity(manager, run["id"], "developer", "approval")
+            time.sleep(0.5)
+            activity = manager.get_run_detail(run["id"])["activity"]["developer"]
+            self.assertEqual(activity["tool"], "write_file")
+            self.assertFalse(activity["stuck"])
+            self.assertEqual(wait_for_run(manager, run["id"])["status"], "completed")
+
+    def test_settings_are_read_from_environment(self):
+        env = {
+            "AGENT_STREAM": "0", "AGENT_MAX_RETRIES": "5", "AGENT_RETRY_BASE_DELAY": "0.5",
+            "AGENT_RETRY_MAX_DELAY": "10", "AGENT_STUCK_AFTER": "120",
+        }
+        with mock.patch.dict(os.environ, env):
+            settings = Settings.from_env()
+        self.assertFalse(settings.stream)
+        self.assertEqual(settings.max_retries, 5)
+        self.assertEqual(settings.retry_base_delay_seconds, 0.5)
+        self.assertEqual(settings.retry_max_delay_seconds, 10.0)
+        self.assertEqual(settings.stuck_after_seconds, 120)
+        defaults = Settings()
+        self.assertTrue(defaults.stream)
+        self.assertEqual(defaults.max_retries, 3)
+        self.assertEqual(defaults.stuck_after_seconds, 90)
+
+
 if __name__ == "__main__":
     unittest.main()

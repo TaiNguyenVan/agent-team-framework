@@ -158,14 +158,39 @@ SQLite lưu ba nhóm dữ liệu:
 | `runs` | Task, trạng thái, kết quả cuối, lỗi, thời gian |
 | `events` | Event theo thời gian: run/agent/tool/approval |
 | `approvals` | Yêu cầu phê duyệt, payload tool, quyết định |
+| `checkpoints` | Mỗi bước đã xong: agent, output, token, approval của bước |
 
-Trạng thái agent hiện tại được giữ trong bộ nhớ của `WorkflowManager` và suy ra thêm từ event. Khi hệ thống lớn hơn, nên persist agent state riêng để khôi phục sau khi restart.
+Trạng thái agent đang chạy, cờ hủy, approval đang chờ và heartbeat được giữ trong bộ nhớ của `WorkflowManager`. Run không chạy trong process hiện tại thì trạng thái agent được suy ra từ checkpoint.
+
+### Retry, checkpoint và Resume
+
+- **Retry:** `WorkflowManager._chat()` bọc mỗi lần gọi model. `ProviderError.retryable` cho biết lỗi có đáng thử lại không (lỗi mạng, timeout, stream bị cắt, HTTP 408/429/5xx). Thời gian chờ tính trong `app/retry.py`: exponential backoff có jitter, hoặc đúng `Retry-After` của server. Vì retry nằm ở workflow nên provider tự viết chỉ cần raise `ProviderError(retryable=True)` là được thử lại.
+- **Checkpoint:** sau mỗi bước xong, `_run_workflow()` lưu output, token và id các approval của bước vào bảng `checkpoints`.
+- **Resume:** `resume_run()` lấy đoạn checkpoint liên tục từ bước 0 khớp với các bước của workflow, dựng lại context từ output đã lưu và chạy tiếp từ bước đầu chưa có checkpoint. Bước đó chạy lại từ đầu.
+- **Restart:** khi `WorkflowManager` khởi tạo, run còn `queued`, `running` hoặc `waiting_approval` được chuyển sang `interrupted` (thread của nó đã mất cùng process cũ) và approval đang chờ bị chuyển sang `rejected`. Vì vậy chỉ chạy một server cho mỗi file SQLite.
+
+### Chạy tiếp từ giữa một bước (chưa làm)
+
+Resume hiện chạy lại cả bước dở. Muốn chạy tiếp từ giữa bước, ví dụ Developer đã ghi 3 trong 5 file, cần thêm:
+
+1. Lưu lịch sử hội thoại của bước (`messages`, gồm cả `tool_calls` và kết quả tool) sau mỗi lần gọi model và mỗi tool call, không chỉ output cuối.
+2. Ghi lại tool call nào đã chạy xong và kết quả của nó, để khi chạy tiếp không chạy lại tool có tác dụng phụ (`write_file`, `run_command`). Tool call đang chạy dở lúc server dừng thì không biết đã có tác dụng hay chưa, nên phải hỏi người dùng.
+3. Liên kết approval với từng tool call cụ thể, để approval đã cho không bị hỏi lại và approval chưa dùng không bị dùng nhầm.
+4. Kiểm tra workspace chưa bị đổi ngoài luồng (ví dụ hash các file agent đã ghi), vì lịch sử hội thoại mô tả trạng thái file lúc đó.
+5. Chấp nhận rằng model không trả lời giống hệt lần trước: chạy tiếp là gửi lại lịch sử đã lưu và để model đi tiếp, không phải phát lại.
+
+### Streaming và heartbeat
+
+`OpenAICompatibleProvider` gửi `stream: true` (kèm `stream_options.include_usage`) và ghép các chunk SSE thành một `ChatResult`, gồm cả `tool_calls` đến từng mảnh. Timeout của socket áp dụng cho từng lần đọc, nên `AGENT_REQUEST_TIMEOUT` thành thời gian im lặng tối đa chứ không phải tổng thời gian. Nếu endpoint từ chối streaming (HTTP 400, 404, 405, 415, 422, 501), provider gọi lại không streaming và tắt streaming cho các lần sau; nếu endpoint lờ `stream` và trả JSON thường thì vẫn đọc được.
+
+Mỗi chunk, dòng keep-alive hay text suy nghĩ gọi callback `on_activity`, cập nhật "lần cuối có tín hiệu" của agent trong bộ nhớ. `get_run_detail()["activity"]` tính số giây từ lần đó và đánh dấu `stuck` khi agent đang chờ model quá `AGENT_STUCK_AFTER` giây. Provider tự viết không nhận `on_activity` vẫn chạy được, chỉ không có heartbeat trong lúc gọi.
 
 ## 7. Event model và hướng AG-UI
 
 Event nội bộ v0.1 dùng các type dễ hiểu:
 
-- `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `RUN_CANCELLED`
+- `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `RUN_CANCELLED`, `RUN_INTERRUPTED`, `RUN_RESUMED`
+- `MODEL_CALL_RETRY`
 - `AGENT_STARTED`, `AGENT_FINISHED`
 - `TOOL_CALL_STARTED`, `TOOL_CALL_FINISHED`, `TOOL_CALL_ERROR`
 - `APPROVAL_REQUESTED`, `APPROVAL_DECIDED`, `APPROVAL_TIMEOUT`

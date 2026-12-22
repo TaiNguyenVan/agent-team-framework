@@ -5,6 +5,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _env_float(name: str, default: float) -> float:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return max(float(value), 0.0)
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     value = os.getenv(name)
     if value is None:
@@ -30,7 +37,21 @@ class Settings:
     database: Path = Path("data/agent-team.db")
     approval_timeout_seconds: int = 3600
     max_tool_steps: int = 8
+    # With streaming: seconds with no data at all from the endpoint before a
+    # call counts as timed out. Without streaming the whole answer must
+    # arrive within it.
     request_timeout_seconds: int = 180
+    # Ask the endpoint to stream its answer, so a long answer is not a timeout
+    # and the dashboard can tell a working agent from a stuck one.
+    stream: bool = True
+    # Retries after a failed model call (network error, timeout, HTTP 408,
+    # 429 or 5xx); 0 turns retries off.
+    max_retries: int = 3
+    retry_base_delay_seconds: float = 2.0
+    retry_max_delay_seconds: float = 60.0
+    # The dashboard warns that an agent may be stuck after this many seconds
+    # without data from the model.
+    stuck_after_seconds: int = 90
     # Tokens one run may use across all agents; 0 means no limit.
     max_run_tokens: int = 0
 
@@ -66,6 +87,11 @@ class Settings:
             max_tool_steps=int(os.getenv("AGENT_MAX_TOOL_STEPS", "8")),
             request_timeout_seconds=int(os.getenv("AGENT_REQUEST_TIMEOUT", "180")),
             max_run_tokens=max(int(os.getenv("AGENT_MAX_RUN_TOKENS", "0")), 0),
+            stream=_env_bool("AGENT_STREAM", True),
+            max_retries=max(int(os.getenv("AGENT_MAX_RETRIES", "3")), 0),
+            retry_base_delay_seconds=_env_float("AGENT_RETRY_BASE_DELAY", 2.0),
+            retry_max_delay_seconds=_env_float("AGENT_RETRY_MAX_DELAY", 60.0),
+            stuck_after_seconds=max(int(os.getenv("AGENT_STUCK_AFTER", "90")), 1),
         )
 
     @property
@@ -83,4 +109,8 @@ class Settings:
             "api_key_configured": bool(self.api_key),
             "workspace": str(self.workspace),
             "max_run_tokens": self.max_run_tokens,
+            "stream": self.stream,
+            "request_timeout_seconds": self.request_timeout_seconds,
+            "max_retries": self.max_retries,
+            "stuck_after_seconds": self.stuck_after_seconds,
         }

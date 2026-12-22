@@ -25,6 +25,12 @@ DASHBOARD_HTML = r'''<!doctype html>
     .event { border-bottom:1px solid #1d2731; padding:7px 0; white-space:pre-wrap; word-break:break-word; }
     .tokens { color:var(--purple); font-size:12px; margin-top:4px; }
     .tokens .est { color:var(--muted); font-style:italic; }
+    .activity { color:var(--muted); font-size:12px; margin-top:4px; }
+    .activity.stuck { color:var(--red); font-weight:bold; }
+    .runs { max-height:160px; overflow:auto; margin:0 0 10px; }
+    .runitem { display:block; width:100%; text-align:left; margin:0 0 4px; padding:5px 7px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .runitem.current { border-color:var(--green); }
+    .failed,.interrupted{color:var(--red)} .cancelled{color:var(--muted)} .completed{color:#8fb8dd}
     .approval { border:1px dashed var(--orange); padding:10px; margin:10px 0; white-space:pre-wrap; word-break:break-word; }
     @media (max-width:1100px){ main{grid-template-columns:260px minmax(0,1fr);} #right{grid-column:1/-1;} }
   </style>
@@ -48,8 +54,11 @@ DASHBOARD_HTML = r'''<!doctype html>
     <textarea id="task" placeholder="Nhập yêu cầu công việc...">Tạo một tính năng nhỏ và kiểm chứng bằng test.</textarea>
     <p><button class="primary" onclick="createRun()">Run agent team</button>
     <button onclick="cancelRun()">Cancel</button></p>
+    <h2>Runs gần đây</h2>
+    <div id="runs" class="runs muted">Chưa có run.</div>
     <h2>Run</h2>
     <div id="runInfo" class="muted">Chưa có run.</div>
+    <div id="resumeBox"></div>
     <div id="approvals"></div>
   </section>
   <section>
@@ -64,6 +73,7 @@ DASHBOARD_HTML = r'''<!doctype html>
 <script>
 let currentRunId = null;
 let timer = null;
+const FINAL = ['completed','failed','cancelled','interrupted'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path, options={}) {
   const res = await fetch(path, {headers:{'Content-Type':'application/json'}, ...options});
@@ -79,7 +89,18 @@ async function loadMeta(){
   workflows = (await api('/api/workflows')).workflows;
   document.getElementById('workflow').innerHTML = workflows.map(w=>`<option value="${esc(w.id)}">${esc(w.name)}</option>`).join('');
   onWorkflowChange();
+  await loadRuns();
 }
+async function loadRuns(){
+  const runs = (await api('/api/runs')).runs || [];
+  document.getElementById('runs').innerHTML = runs.length ? runs.slice(0,20).map(r=>`<button class="runitem ${r.id===currentRunId?'current':''}" onclick="openRun('${esc(r.id)}')" title="${esc(r.task)}"><span class="${esc(r.status)}">${esc(r.status)}</span> · ${esc(r.workflow)} · ${esc(r.task)}</button>`).join('') : 'Chưa có run.';
+}
+async function openRun(id){
+  currentRunId = id;
+  await poll();
+  await loadRuns();
+}
+function startPolling(){ clearInterval(timer); timer = setInterval(poll, 1200); }
 let workflows = [];
 function selectedWorkflow(){
   return workflows.find(w => w.id === document.getElementById('workflow').value);
@@ -100,13 +121,31 @@ function tokensHtml(u, withTotal=false){
   const total = withTotal ? `<b>${approx}${fmt(u.total_tokens)}</b> tokens · ` : '';
   return `<div class="tokens">${total}in ${approx}${fmt(u.input_tokens)} · out ${approx}${fmt(u.output_tokens)} · ${fmt(u.model_calls)} call${u.model_calls===1?'':'s'}${u.estimated?' <span class="est">(ước tính)</span>':''}</div>`;
 }
-function agentHtml(a, statuses, sub=false, usage={}){
-  const st = statuses[a.id] || 'idle';
-  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${tokensHtml(usage[a.id])}</div>`;
+const secs = n => `${Math.round(Number(n||0))} giây`;
+function activityHtml(act, stuckAfter){
+  if (!act) return '';
+  let what;
+  if (act.phase === 'model') {
+    const how = act.streaming === true ? `đang nhận dữ liệu (${fmt(act.received_chars)} ký tự)` : act.streaming === false ? 'chờ câu trả lời (không streaming)' : 'đang gọi model';
+    what = `${how}${act.attempt>1?` · lần thử ${act.attempt}`:''}`;
+  } else if (act.phase === 'retry_wait') {
+    what = `gọi model lỗi, chờ thử lại (lần ${act.attempt+1})`;
+  } else if (act.phase === 'tool') {
+    what = `đang chạy tool ${esc(act.tool)} (${secs(act.phase_seconds)})`;
+  } else if (act.phase === 'approval') {
+    what = `chờ duyệt ${esc(act.tool)}`;
+  } else what = esc(act.phase);
+  const last = act.phase === 'model' ? ` · tín hiệu cuối ${secs(act.seconds_since_activity)} trước` : '';
+  if (act.stuck) return `<div class="activity stuck">CÓ THỂ BỊ TREO: không nhận được dữ liệu từ model ${secs(act.seconds_since_activity)} (ngưỡng ${secs(stuckAfter)})${act.streaming===false?'. Streaming đang tắt nên câu trả lời dài cũng trông như vậy.':''}</div>`;
+  return `<div class="activity">${what}${last}</div>`;
 }
-function renderTree(tree, statuses, usage={}){
+function agentHtml(a, statuses, sub=false, usage={}, activity={}, stuckAfter=0){
+  const st = statuses[a.id] || 'idle';
+  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}</div>`;
+}
+function renderTree(tree, statuses, usage={}, activity={}, stuckAfter=0){
   agentsCache = tree;
-  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage) + p.subagents.map(s=>agentHtml(s,statuses,true,usage)).join('')).join('');
+  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage,activity,stuckAfter) + p.subagents.map(s=>agentHtml(s,statuses,true,usage,activity,stuckAfter)).join('')).join('');
 }
 async function createRun(){
   const task = document.getElementById('task').value;
@@ -118,7 +157,14 @@ async function createRun(){
   catch (err) { document.getElementById('runInfo').innerHTML = `<span style="color:var(--red)">${esc(err.message)}</span>`; return; }
   currentRunId = run.id;
   await poll();
-  clearInterval(timer); timer = setInterval(poll, 1200);
+  await loadRuns();
+}
+async function resumeRun(){
+  if (!currentRunId) return;
+  try { await api(`/api/runs/${currentRunId}/resume`, {method:'POST', body:'{}'}); }
+  catch (err) { document.getElementById('resumeBox').innerHTML = `<span style="color:var(--red)">${esc(err.message)}</span>`; return; }
+  await poll();
+  await loadRuns();
 }
 async function cancelRun(){
   if (!currentRunId) return;
@@ -134,7 +180,14 @@ async function poll(){
   const run = await api(`/api/runs/${currentRunId}`);
   const usage = run.token_usage || {agents:{}, total:null};
   document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + tokensHtml(usage.total, true) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
-  renderTree(run.agents, run.agent_status || {}, usage.agents || {});
+  const activity = run.activity || {};
+  renderTree(run.agents, run.agent_status || {}, usage.agents || {}, activity, run.stuck_after_seconds);
+  const stuck = Object.entries(activity).filter(([,a])=>a.stuck).map(([id])=>id);
+  if (stuck.length) document.getElementById('runInfo').innerHTML += `<br><span style="color:var(--red)">Có thể bị treo: ${esc(stuck.join(', '))}</span>`;
+  const done = (run.checkpoints||[]).length;
+  document.getElementById('resumeBox').innerHTML = run.resumable
+    ? `<p><button class="primary" onclick="resumeRun()">Resume từ ${esc(run.resume_from)}</button><br><span class="muted">${done} bước đã xong sẽ được giữ lại, không chạy lại.</span></p>`
+    : '';
   const pending = (run.approvals||[]).filter(a=>a.status==='pending');
   document.getElementById('approvals').innerHTML = pending.map(a=>`
     <div class="approval"><span class="orange">approval required</span>\n${esc(a.agent_id)} → ${esc(a.action)}\n${esc(JSON.stringify(a.payload,null,2))}
@@ -142,7 +195,8 @@ async function poll(){
     <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');
   document.getElementById('events').innerHTML = (run.events||[]).map(e=>`
     <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.usage?tokensHtml(e.data.usage, true):''}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');
-  if (['completed','failed','cancelled'].includes(run.status)) clearInterval(timer);
+  if (FINAL.includes(run.status)) { if (timer) { clearInterval(timer); timer = null; loadRuns(); } }
+  else if (!timer) startPolling();
 }
 loadMeta().catch(err => document.getElementById('meta').textContent = err.message);
 </script>

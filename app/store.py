@@ -77,6 +77,19 @@ class Store:
                     created_at TEXT NOT NULL,
                     decided_at TEXT
                 );
+
+                -- One row per finished workflow step: what a resumed run
+                -- reuses instead of running the step again.
+                CREATE TABLE IF NOT EXISTS checkpoints (
+                    run_id TEXT NOT NULL,
+                    step_index INTEGER NOT NULL,
+                    agent_id TEXT NOT NULL,
+                    output TEXT NOT NULL,
+                    usage_json TEXT NOT NULL,
+                    approvals_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, step_index)
+                );
                 """
             )
             # Databases created before workflows existed lack these columns.
@@ -108,6 +121,7 @@ class Store:
         status: str | None = None,
         result: str | None = None,
         error: str | None = None,
+        clear_error: bool = False,
     ) -> None:
         fields: list[str] = []
         values: list[Any] = []
@@ -120,6 +134,8 @@ class Store:
         if error is not None:
             fields.append("error = ?")
             values.append(error)
+        elif clear_error:
+            fields.append("error = NULL")
         fields.append("updated_at = ?")
         values.append(utc_now())
         values.append(run_id)
@@ -249,3 +265,67 @@ class Store:
             item["payload"] = json.loads(item.pop("payload_json") or "{}")
             approvals.append(item)
         return approvals
+
+    def expire_pending_approvals(self, run_id: str) -> list[str]:
+        """Reject this run's pending approvals; nobody is waiting for them any more."""
+        now = utc_now()
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT id FROM approvals WHERE run_id = ? AND status = 'pending'", (run_id,)
+            ).fetchall()
+            conn.execute(
+                """
+                UPDATE approvals SET status = 'rejected', decided_at = ?
+                WHERE run_id = ? AND status = 'pending'
+                """,
+                (now, run_id),
+            )
+        return [row["id"] for row in rows]
+
+    def save_checkpoint(
+        self,
+        run_id: str,
+        step_index: int,
+        agent_id: str,
+        output: str,
+        usage: dict[str, Any],
+        approvals: list[str],
+    ) -> None:
+        with self._connection() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO checkpoints(
+                    run_id, step_index, agent_id, output, usage_json, approvals_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    step_index,
+                    agent_id,
+                    output,
+                    json.dumps(usage),
+                    json.dumps(approvals),
+                    utc_now(),
+                ),
+            )
+
+    def list_checkpoints(self, run_id: str) -> list[dict]:
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM checkpoints WHERE run_id = ? ORDER BY step_index ASC", (run_id,)
+            ).fetchall()
+        checkpoints: list[dict] = []
+        for row in rows:
+            item = dict(row)
+            item["usage"] = json.loads(item.pop("usage_json") or "{}")
+            item["approvals"] = json.loads(item.pop("approvals_json") or "[]")
+            checkpoints.append(item)
+        return checkpoints
+
+    def list_runs_with_status(self, statuses: set[str]) -> list[dict]:
+        marks = ", ".join("?" for _ in statuses)
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM runs WHERE status IN ({marks})", tuple(sorted(statuses))
+            ).fetchall()
+        return [dict(row) for row in rows]
