@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .config import Settings
+from .usage import usage_from_response
 
 
 @dataclass
@@ -15,6 +16,10 @@ class ChatResult:
     content: str = ""
     tool_calls: list[dict[str, Any]] | None = None
     raw: dict[str, Any] | None = None
+    # Token usage reported by the endpoint: input_tokens, output_tokens and
+    # estimated=False. None when the endpoint reports none; the workflow then
+    # estimates it.
+    usage: dict[str, Any] | None = None
 
 
 class ProviderError(RuntimeError):
@@ -25,6 +30,7 @@ class MockProvider:
     """Deterministic provider for demos and tests.
 
     It lets the whole framework run before the company endpoint is connected.
+    It reports no token usage, so the workflow estimates it.
     The Developer agent emits one write_file tool call so the approval flow can
     be tested end to end.
     """
@@ -160,6 +166,7 @@ class OpenAICompatibleProvider:
             content=message.get("content") or "",
             tool_calls=message.get("tool_calls") or None,
             raw=raw,
+            usage=usage_from_response(raw),
         )
 
 

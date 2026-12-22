@@ -48,7 +48,7 @@ Mục tiêu: dùng cùng team ở nhà với Claude API key.
 - Anthropic/Claude provider.
 - Profile Home tách workspace/log/memory/credential khỏi Company.
 - Chọn profile khi tạo run.
-- Theo dõi token/chi phí ước tính.
+- Theo dõi chi phí ước tính. (Số token theo agent và theo run đã có trên dashboard.)
 - Không fallback tự động từ Company sang Home hoặc ngược lại.
 
 ## v0.5 — Workflow thông minh hơn
