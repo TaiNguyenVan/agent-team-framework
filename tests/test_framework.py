@@ -7,6 +7,7 @@ import threading
 from http.server import ThreadingHTTPServer
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -615,6 +616,221 @@ class WorkflowTokenUsageTests(unittest.TestCase):
             self.assertEqual(detail["token_usage"]["total"]["total_tokens"], 10)
             error = [e for e in detail["events"] if e["type"] == "RUN_ERROR"][0]
             self.assertEqual(error["data"]["usage"]["total_tokens"], 10)
+
+
+
+class WorkspacePathTests(unittest.TestCase):
+    """The workspace may itself sit under a folder named build, dist or venv."""
+
+    def test_list_and_search_work_when_workspace_is_under_build_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "build" / "myapp"
+            (workspace / "src").mkdir(parents=True)
+            (workspace / "src" / "main.py").write_text("print('needle')\n", encoding="utf-8")
+            (workspace / "node_modules" / "pkg").mkdir(parents=True)
+            (workspace / "node_modules" / "pkg" / "index.js").write_text("needle\n", encoding="utf-8")
+            executor = ToolExecutor(workspace, approval_callback=lambda *_: True)
+
+            listing = executor.execute("developer", "list_files", {})
+            self.assertEqual(listing.splitlines(), [str(Path("src") / "main.py")])
+
+            hits = executor.execute("developer", "search_text", {"query": "needle"})
+            self.assertEqual(len(hits.splitlines()), 1)
+            self.assertIn("main.py:1:", hits)
+
+
+class RunCommandTests(unittest.TestCase):
+    def test_windows_split_handles_quotes_and_backslashes(self):
+        from app.tools import split_command
+
+        self.assertEqual(
+            split_command('python -c "print(1)"', windows=True), ["python", "-c", "print(1)"]
+        )
+        self.assertEqual(
+            split_command(r"py -3 scripts\test.py", windows=True), ["py", "-3", r"scripts\test.py"]
+        )
+        self.assertEqual(
+            split_command(r'run "C:\Program Files\x" "a ""b"""', windows=True),
+            ["run", r"C:\Program Files\x", 'a "b"'],
+        )
+        self.assertEqual(split_command(r'echo \"hi\"', windows=True), ["echo", '"hi"'])
+        self.assertEqual(
+            split_command('python -c "print(1)"', windows=False), ["python", "-c", "print(1)"]
+        )
+
+    def test_quoted_argument_reaches_the_program(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(Path(tmp), approval_callback=lambda *_: True)
+            output = executor.execute(
+                "developer", "run_command", {"command": f'"{sys.executable}" -c "print(6*7)"'}
+            )
+            self.assertTrue(output.startswith("exit_code=0"), output)
+            self.assertIn("42", output)
+
+    def test_secrets_are_not_passed_to_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            (workspace / "dump_env.py").write_text(
+                "import os\n"
+                "for name in ('AI_API_KEY', 'COMPANY_AI_API_KEY', 'GITHUB_TOKEN',\n"
+                "             'MY_SERVICE_SECRET', 'DB_PASSWORD', 'AGENT_TEST_PLAIN'):\n"
+                "    print(name, os.environ.get(name, 'MISSING'))\n"
+                "print('PATH', 'SET' if os.environ.get('PATH') else 'MISSING')\n",
+                encoding="utf-8",
+            )
+            secret_env = {
+                "AI_API_KEY": "sk-test-1",
+                "COMPANY_AI_API_KEY": "sk-test-2",
+                "GITHUB_TOKEN": "ghp-test",
+                "MY_SERVICE_SECRET": "s3",
+                "DB_PASSWORD": "pw",
+                "AGENT_TEST_PLAIN": "kept",
+            }
+            executor = ToolExecutor(workspace, approval_callback=lambda *_: True)
+            with mock.patch.dict(os.environ, secret_env):
+                output = executor.execute(
+                    "developer", "run_command", {"command": f'"{sys.executable}" dump_env.py'}
+                )
+            self.assertTrue(output.startswith("exit_code=0"), output)
+            for name in ("AI_API_KEY", "COMPANY_AI_API_KEY", "GITHUB_TOKEN", "MY_SERVICE_SECRET", "DB_PASSWORD"):
+                self.assertIn(f"{name} MISSING", output)
+            self.assertIn("AGENT_TEST_PLAIN kept", output)
+            self.assertIn("PATH SET", output)
+            self.assertNotIn("sk-test", output)
+
+
+class SecretFileTests(unittest.TestCase):
+    def _workspace(self, root: Path) -> Path:
+        (root / ".ssh").mkdir()
+        (root / ".ssh" / "config").write_text("Host x needle\n", encoding="utf-8")
+        files = {
+            ".env": "AI_API_KEY=needle\n",
+            ".env.local": "TOKEN=needle\n",
+            ".env.example": "AI_API_KEY=needle-example\n",
+            "server.pem": "needle\n",
+            "deploy.key": "needle\n",
+            "id_rsa": "needle\n",
+            "app.py": "needle = 1\n",
+        }
+        for name, text in files.items():
+            (root / name).write_text(text, encoding="utf-8")
+        return root
+
+    def test_read_file_refuses_secret_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(self._workspace(Path(tmp)), approval_callback=lambda *_: True)
+            for path in (".env", ".env.local", "server.pem", "deploy.key", "id_rsa", ".ssh/config", "./.ENV"):
+                with self.assertRaises(ToolError, msg=path):
+                    executor.execute("developer", "read_file", {"path": path})
+            self.assertIn("needle-example", executor.execute("developer", "read_file", {"path": ".env.example"}))
+            self.assertIn("needle", executor.execute("developer", "read_file", {"path": "app.py"}))
+
+    def test_symlink_to_secret_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._workspace(Path(tmp))
+            try:
+                (root / "notes.txt").symlink_to(root / ".env")
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not available")
+            executor = ToolExecutor(root, approval_callback=lambda *_: True)
+            with self.assertRaises(ToolError):
+                executor.execute("developer", "read_file", {"path": "notes.txt"})
+
+    def test_list_and_search_skip_secret_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(self._workspace(Path(tmp)), approval_callback=lambda *_: True)
+            listing = executor.execute("developer", "list_files", {}).splitlines()
+            self.assertEqual(sorted(listing), [".env.example", "app.py"])
+            hits = executor.execute("developer", "search_text", {"query": "needle"})
+            self.assertEqual(sorted(h.split(":")[0] for h in hits.splitlines()), [".env.example", "app.py"])
+            with self.assertRaises(ToolError):
+                executor.execute("developer", "search_text", {"query": "needle", "path": ".env"})
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_git_tools_do_not_show_secret_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            make_git_repo(root)
+            subprocess.run(["git", "rm", "-q", "--cached", "greet.py"], cwd=root, check=True)
+            (root / ".env").write_text("AI_API_KEY=needle-in-git\n", encoding="utf-8")
+            (root / "config").mkdir()
+            (root / "config" / "prod.pem").write_text("needle-in-git\n", encoding="utf-8")
+            (root / "notes.md").write_text("visible change\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-f", ".env", "config", "notes.md"], cwd=root, check=True)
+            subprocess.run(
+                ["git", "-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", "add env"],
+                cwd=root, check=True,
+            )
+            executor = ToolExecutor(root, approval_callback=lambda *_: True)
+            diff = executor.execute("reviewer", "git_diff", {"target": "HEAD~1..HEAD"})
+            show = executor.execute("reviewer", "git_show", {"ref": "HEAD"})
+            for output in (diff, show):
+                self.assertIn("visible change", output)
+                self.assertNotIn("needle-in-git", output)
+            with self.assertRaises(ToolError):
+                executor.execute("reviewer", "git_show", {"ref": "HEAD", "path": ".env"})
+
+
+class RunTokenLimitTests(unittest.TestCase):
+    def _manager(self, root: Path, limit: int) -> WorkflowManager:
+        return WorkflowManager(Settings(
+            mock=True,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+            approval_timeout_seconds=10,
+            max_run_tokens=limit,
+        ))
+
+    def _provider(self):
+        from app.provider import ChatResult
+
+        class CountingProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, messages, tools=None):
+                self.calls += 1
+                return ChatResult(
+                    content="ok",
+                    usage={"input_tokens": 90, "output_tokens": 10, "estimated": False},
+                )
+
+        return CountingProvider()
+
+    def test_run_stops_when_token_limit_is_reached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), limit=250)
+            manager.provider = self._provider()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "failed")
+            self.assertIn("token limit", detail["error"].lower())
+            # 100 tokens per call: the third call reaches 300 >= 250 and stops the run.
+            self.assertEqual(manager.provider.calls, 3)
+            self.assertEqual(detail["token_usage"]["total"]["total_tokens"], 300)
+            error = [e for e in detail["events"] if e["type"] == "RUN_ERROR"][0]
+            self.assertEqual(error["data"]["reason"], "token_limit")
+            self.assertEqual(error["data"]["max_run_tokens"], 250)
+            self.assertEqual(error["data"]["usage"]["total_tokens"], 300)
+            started = [e for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+            self.assertEqual(len(started), 3)
+
+    def test_zero_means_no_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), limit=0)
+            manager.provider = self._provider()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+
+    def test_limit_is_read_from_environment(self):
+        with mock.patch.dict(os.environ, {"AGENT_MAX_RUN_TOKENS": "5000"}):
+            settings = Settings.from_env()
+        self.assertEqual(settings.max_run_tokens, 5000)
+        self.assertEqual(settings.public_dict()["max_run_tokens"], 5000)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_MAX_RUN_TOKENS", None)
+            self.assertEqual(Settings.from_env().max_run_tokens, 0)
 
 
 if __name__ == "__main__":

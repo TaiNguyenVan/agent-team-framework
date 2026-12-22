@@ -20,6 +20,15 @@ from .workflows import (
 )
 
 
+class TokenLimitExceeded(RuntimeError):
+    """The run used AGENT_MAX_RUN_TOKENS tokens or more and was stopped."""
+
+    def __init__(self, used: int, limit: int):
+        super().__init__(f"Token limit reached: the run used {used} tokens (limit {limit})")
+        self.used = used
+        self.limit = limit
+
+
 class WorkflowManager:
     """Runs the agile team workflow and owns approvals/cancellation.
 
@@ -110,6 +119,23 @@ class WorkflowManager:
             total = agents.setdefault(agent_id, token_usage.empty_usage())
             token_usage.add_call(total, call)
             return dict(total)
+
+    def _check_token_limit(self, run_id: str, agent_id: str) -> None:
+        """Stop the run once it has used the configured token limit.
+
+        Checked after every model call, so the run can go past the limit by
+        at most one call; the tool calls that call asked for are not run.
+        """
+        limit = self.settings.max_run_tokens
+        if limit <= 0:
+            return
+        with self._lock:
+            used = sum(
+                usage["total_tokens"] for usage in self._agent_usage.get(run_id, {}).values()
+            )
+        if used >= limit:
+            self._set_agent_status(run_id, agent_id, "stopped")
+            raise TokenLimitExceeded(used, limit)
 
     def _run_total_usage(self, run_id: str) -> dict[str, Any]:
         return self.get_token_usage(run_id)["total"]
@@ -229,6 +255,18 @@ class WorkflowManager:
                 "Run completed",
                 data={"usage": self._run_total_usage(run_id)},
             )
+        except TokenLimitExceeded as exc:
+            self.store.update_run(run_id, status="failed", error=str(exc))
+            self.store.add_event(
+                run_id,
+                "RUN_ERROR",
+                str(exc),
+                data={
+                    "usage": self._run_total_usage(run_id),
+                    "reason": "token_limit",
+                    "max_run_tokens": exc.limit,
+                },
+            )
         except InterruptedError as exc:
             self.store.update_run(run_id, status="cancelled", error=str(exc))
             self.store.add_event(
@@ -298,6 +336,7 @@ class WorkflowManager:
                 messages, tool_schemas, result.content, result.tool_calls
             )
             agent_usage = self._record_usage(run_id, agent_id, call_usage)
+            self._check_token_limit(run_id, agent_id)
             if result.content:
                 final_content = result.content
             if not result.tool_calls:

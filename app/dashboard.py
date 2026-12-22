@@ -18,7 +18,7 @@ DASHBOARD_HTML = r'''<!doctype html>
     button:hover { border-color:var(--green); } button.primary { color:var(--green); border-color:var(--green); }
     .agent { border:1px dashed #465362; padding:8px; margin:0 0 8px; }
     .sub { margin-left:22px; border-style:dotted; }
-    .status { float:right; color:var(--muted); } .running{color:var(--green)} .waiting_approval{color:var(--orange)} .done{color:#8fb8dd}
+    .status { float:right; color:var(--muted); } .running{color:var(--green)} .waiting_approval{color:var(--orange)} .done{color:#8fb8dd} .stopped{color:var(--red)}
     .agent.skipped { opacity:.35; } .status.skipped{color:var(--muted); font-style:italic}
     select, input { width:100%; background:#070a0d; color:var(--text); border:1px dashed #465362; padding:7px; font:inherit; margin:0 0 8px; }
     label { display:block; color:var(--muted); font-size:11px; margin:0 0 4px; }

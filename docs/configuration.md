@@ -20,6 +20,17 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự reject |
 | `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng tool tối đa cho một agent |
 | `AGENT_REQUEST_TIMEOUT` | `180` | Timeout một request tới AI, tính bằng giây |
+| `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
+
+## Giới hạn token mỗi run
+
+`AGENT_MAX_RUN_TOKENS` chặn một run dùng quá nhiều token, ví dụ khi agent lặp tool hoặc đọc file lớn:
+
+```powershell
+$env:AGENT_MAX_RUN_TOKENS = "500000"
+```
+
+Hệ thống kiểm tra sau mỗi lần gọi model, nên run có thể vượt giới hạn tối đa một lần gọi. Khi chạm giới hạn, tool mà lần gọi đó yêu cầu không được chạy, agent đang chạy có trạng thái `stopped`, run chuyển sang `failed` với event `RUN_ERROR` có `data.reason = "token_limit"`. Ở mock mode, số token là số ước tính.
 
 ## Mock mode
 

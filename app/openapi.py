@@ -9,7 +9,7 @@ OPENAPI = {
     "paths": {
         "/health": {
             "get": {
-                "summary": "Health and safe runtime settings",
+                "summary": "Health and safe runtime settings, including max_run_tokens",
                 "responses": {"200": {"description": "Service is running"}},
             }
         },

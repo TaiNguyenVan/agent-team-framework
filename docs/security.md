@@ -11,6 +11,9 @@
 - Approval chỉ được quyết định một lần, và chỉ qua đúng run sở hữu nó.
 - Workflow `code-review` chỉ đọc: không có tool ghi file/chạy lệnh, và agent không chạy được tool không được cấp.
 - Ghi file và chạy lệnh cần approval.
+- Tool file không đọc file secret và bỏ chúng khỏi kết quả liệt kê, tìm kiếm, `git_diff`, `git_show` (xem mục Secret trong workspace).
+- `run_command` không truyền cho lệnh các biến môi trường trông như secret, gồm API key của endpoint AI.
+- `AGENT_MAX_RUN_TOKENS` có thể dừng run khi dùng quá số token cho phép.
 - Agent lập kế hoạch không có tool sửa code.
 - Researcher/Analyzer/Investigator/QA chỉ đọc.
 - Mock mode là mặc định khi chưa cấu hình endpoint/key.
@@ -21,7 +24,9 @@
 
 `run_command` chạy lệnh thật trong workspace sau approval. Approval là lớp bảo vệ chính. Hãy đọc kỹ command trước khi duyệt, đặc biệt lệnh xóa file, cài package, gọi mạng, sửa Git hoặc truy cập đường dẫn tuyệt đối.
 
-Sandbox đường dẫn chỉ áp dụng cho tool file. Một shell command đã được duyệt vẫn có thể truy cập ngoài workspace theo quyền của user Windows. Version sau nên thêm allowlist lệnh test/build và container/VM sandbox.
+Sandbox đường dẫn chỉ áp dụng cho tool file. Một shell command đã được duyệt vẫn có thể truy cập ngoài workspace theo quyền của user Windows, kể cả đọc file secret mà tool file chặn. Version sau nên thêm allowlist lệnh test/build và container/VM sandbox.
+
+Lệnh không nhận các biến môi trường có tên bắt đầu bằng `AI_` hoặc `COMPANY_AI_`, kết thúc bằng `_KEY`, hoặc chứa `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `APIKEY`, `API_KEY`. Các biến khác như `PATH` vẫn được giữ. Secret có tên khác vẫn lọt qua, nên đừng để secret trong biến môi trường của server nếu không cần.
 
 ### Prompt injection
 
@@ -50,7 +55,14 @@ Khi chạy `code-review` trên repo của người khác, nội dung diff và co
 
 ### Secret trong workspace
 
-Agent có thể đọc file trong workspace nếu vai trò được cấp tool đọc. Không đặt `.env`, key hoặc credential trong workspace demo/project mà agent truy cập, trừ khi đã có cơ chế chặn file nhạy cảm. Version sau nên chặn mặc định `.env`, `*.pem`, `*.key`, credential files và thư mục secret.
+Tool file chặn mặc định các file và thư mục sau (không phân biệt hoa thường, kể cả khi đi qua symlink):
+
+- `.env` và `.env.*`, trừ mẫu `.env.example`, `.env.sample`, `.env.template`, `.env.dist`
+- `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.kdbx`
+- `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `_netrc`, `.pgpass`, `.pypirc`, `.npmrc`, `.git-credentials`, `.htpasswd`
+- mọi file trong `.ssh`, `.aws`, `.azure`, `.gnupg`, `.kube`
+
+`read_file` báo lỗi với các file này; `list_files`, `search_text`, `git_diff` và `git_show` bỏ qua chúng. Riêng git tool cũng bỏ qua các file mẫu `.env.*`. Danh sách nằm trong `app/tools.py` (`SECRET_DIRS`, `SECRET_FILE_NAMES`, `SECRET_SUFFIXES`). Secret nằm trong file có tên khác (ví dụ `config.json`) vẫn đọc được, nên vẫn không nên để credential trong workspace.
 
 ## Checklist trước khi dùng project thật
 
