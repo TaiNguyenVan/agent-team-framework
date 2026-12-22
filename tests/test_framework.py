@@ -17,6 +17,7 @@ from app.agents import AGENT_BY_ID, agent_tree
 from app.config import Settings
 from app.server import is_loopback_host, make_handler
 from app.store import Store
+from app import usage as token_usage
 from app.tools import APPROVAL_REQUIRED, TOOL_SCHEMAS, ToolError, ToolExecutor
 from app.workflow import WorkflowManager
 from app.workflows import WORKFLOWS, effective_tools
@@ -458,6 +459,162 @@ class WorkflowTests(unittest.TestCase):
             errors = [e for e in detail["events"] if e["type"] == "TOOL_CALL_ERROR"]
             self.assertEqual(len(errors), 5)
             self.assertIn("not available", errors[0]["data"]["output"])
+
+
+class TokenUsageTests(unittest.TestCase):
+    def test_usage_is_read_from_openai_response(self):
+        raw = {"usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}}
+        self.assertEqual(
+            token_usage.usage_from_response(raw),
+            {"input_tokens": 120, "output_tokens": 30, "estimated": False},
+        )
+        other = {"usage": {"input_tokens": 7, "output_tokens": 3}}
+        self.assertEqual(token_usage.usage_from_response(other)["input_tokens"], 7)
+        self.assertIsNone(token_usage.usage_from_response({"choices": []}))
+        self.assertIsNone(token_usage.usage_from_response({"usage": {"prompt_tokens": "x"}}))
+        self.assertIsNone(token_usage.usage_from_response(None))
+
+    def test_estimate_is_marked_estimated(self):
+        self.assertEqual(token_usage.estimate_tokens(""), 0)
+        self.assertEqual(token_usage.estimate_tokens("abcde"), 2)
+        call = token_usage.estimate_call_usage(
+            [{"role": "user", "content": "x" * 400}], None, "y" * 40, None
+        )
+        self.assertTrue(call["estimated"])
+        self.assertGreaterEqual(call["input_tokens"], 100)
+        self.assertEqual(call["output_tokens"], 10)
+
+    def test_summary_prefers_live_counts_and_adds_up(self):
+        events = [
+            {"type": "AGENT_FINISHED", "agent_id": "po",
+             "data": {"usage": {"input_tokens": 10, "output_tokens": 5, "model_calls": 1}}},
+            {"type": "AGENT_FINISHED", "agent_id": "qa",
+             "data": {"usage": {"input_tokens": 1, "output_tokens": 1, "model_calls": 1}}},
+            {"type": "RUN_STARTED", "agent_id": None, "data": {}},
+        ]
+        live = {"qa": {"input_tokens": 20, "output_tokens": 4, "model_calls": 2, "estimated": True}}
+        summary = token_usage.summarize(events, live)
+        self.assertEqual(summary["agents"]["po"]["total_tokens"], 15)
+        self.assertEqual(summary["agents"]["qa"]["input_tokens"], 20)
+        self.assertEqual(summary["total"]["input_tokens"], 30)
+        self.assertEqual(summary["total"]["output_tokens"], 9)
+        self.assertEqual(summary["total"]["total_tokens"], 39)
+        self.assertEqual(summary["total"]["model_calls"], 3)
+        self.assertTrue(summary["total"]["estimated"])
+
+    def test_openai_provider_returns_usage(self):
+        from app.provider import OpenAICompatibleProvider
+
+        body = json.dumps({
+            "choices": [{"message": {"content": "hello"}}],
+            "usage": {"prompt_tokens": 11, "completion_tokens": 2},
+        }).encode("utf-8")
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self):
+                return body
+
+        settings = Settings(mock=False, base_url="http://127.0.0.1:1/v1", api_key="k")
+        with mock.patch("urllib.request.urlopen", return_value=FakeResponse()):
+            result = OpenAICompatibleProvider(settings).chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(result.content, "hello")
+        self.assertEqual(result.usage, {"input_tokens": 11, "output_tokens": 2, "estimated": False})
+
+
+class WorkflowTokenUsageTests(unittest.TestCase):
+    def _manager(self, root: Path) -> WorkflowManager:
+        return WorkflowManager(Settings(
+            mock=True,
+            workspace=root / "workspace",
+            database=root / "data" / "test.db",
+            approval_timeout_seconds=10,
+        ))
+
+    def test_mock_run_records_estimated_tokens_per_agent_and_total(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            usage = detail["token_usage"]
+            started = [e["agent_id"] for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+            self.assertEqual(sorted(usage["agents"]), sorted(started))
+            for agent_usage in usage["agents"].values():
+                self.assertGreater(agent_usage["input_tokens"], 0)
+                self.assertGreater(agent_usage["output_tokens"], 0)
+                self.assertTrue(agent_usage["estimated"])
+            total = usage["total"]
+            self.assertTrue(total["estimated"])
+            self.assertEqual(
+                total["input_tokens"],
+                sum(u["input_tokens"] for u in usage["agents"].values()),
+            )
+            self.assertEqual(total["total_tokens"], total["input_tokens"] + total["output_tokens"])
+            # The developer's tool loop makes two model calls.
+            self.assertEqual(usage["agents"]["developer"]["model_calls"], 2)
+            finished = [e for e in detail["events"] if e["type"] == "AGENT_FINISHED"]
+            self.assertTrue(all("usage" in e["data"] for e in finished))
+            run_finished = [e for e in detail["events"] if e["type"] == "RUN_FINISHED"][0]
+            self.assertEqual(run_finished["data"]["usage"], total)
+
+    def test_reported_usage_is_exact_and_survives_restart(self):
+        from app.provider import ChatResult
+
+        class ReportingProvider:
+            def chat(self, messages, tools=None):
+                return ChatResult(
+                    content="ok",
+                    usage={"input_tokens": 100, "output_tokens": 20, "estimated": False},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root)
+            manager.provider = ReportingProvider()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            agents = len(detail["token_usage"]["agents"])
+            self.assertEqual(agents, 5)
+            total = detail["token_usage"]["total"]
+            self.assertEqual(total["input_tokens"], 100 * agents)
+            self.assertEqual(total["output_tokens"], 20 * agents)
+            self.assertFalse(total["estimated"])
+            # A new manager has no in-memory counts; events still give the totals.
+            restarted = self._manager(root)
+            self.assertEqual(restarted.get_run_detail(run["id"])["token_usage"]["total"], total)
+
+    def test_failed_run_keeps_usage_so_far(self):
+        from app.provider import ChatResult, ProviderError
+
+        class FailSecondCallProvider:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, messages, tools=None):
+                self.calls += 1
+                if self.calls == 2:
+                    raise ProviderError("boom")
+                return ChatResult(
+                    content="ok",
+                    usage={"input_tokens": 9, "output_tokens": 1, "estimated": False},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            manager.provider = FailSecondCallProvider()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "failed")
+            self.assertEqual(detail["token_usage"]["total"]["total_tokens"], 10)
+            error = [e for e in detail["events"] if e["type"] == "RUN_ERROR"][0]
+            self.assertEqual(error["data"]["usage"]["total_tokens"], 10)
 
 
 if __name__ == "__main__":

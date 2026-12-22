@@ -23,6 +23,8 @@ DASHBOARD_HTML = r'''<!doctype html>
     select, input { width:100%; background:#070a0d; color:var(--text); border:1px dashed #465362; padding:7px; font:inherit; margin:0 0 8px; }
     label { display:block; color:var(--muted); font-size:11px; margin:0 0 4px; }
     .event { border-bottom:1px solid #1d2731; padding:7px 0; white-space:pre-wrap; word-break:break-word; }
+    .tokens { color:var(--purple); font-size:12px; margin-top:4px; }
+    .tokens .est { color:var(--muted); font-style:italic; }
     .approval { border:1px dashed var(--orange); padding:10px; margin:10px 0; white-space:pre-wrap; word-break:break-word; }
     @media (max-width:1100px){ main{grid-template-columns:260px minmax(0,1fr);} #right{grid-column:1/-1;} }
   </style>
@@ -91,13 +93,20 @@ function onWorkflowChange(){
 }
 let agentsCache = [];
 function allAgentIds(){ return agentsCache.flatMap(p => [p.id, ...p.subagents.map(s=>s.id)]); }
-function agentHtml(a, statuses, sub=false){
-  const st = statuses[a.id] || 'idle';
-  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div></div>`;
+const fmt = n => Number(n || 0).toLocaleString('en-US');
+function tokensHtml(u, withTotal=false){
+  if (!u || !u.model_calls) return '';
+  const approx = u.estimated ? '~' : '';
+  const total = withTotal ? `<b>${approx}${fmt(u.total_tokens)}</b> tokens · ` : '';
+  return `<div class="tokens">${total}in ${approx}${fmt(u.input_tokens)} · out ${approx}${fmt(u.output_tokens)} · ${fmt(u.model_calls)} call${u.model_calls===1?'':'s'}${u.estimated?' <span class="est">(ước tính)</span>':''}</div>`;
 }
-function renderTree(tree, statuses){
+function agentHtml(a, statuses, sub=false, usage={}){
+  const st = statuses[a.id] || 'idle';
+  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${tokensHtml(usage[a.id])}</div>`;
+}
+function renderTree(tree, statuses, usage={}){
   agentsCache = tree;
-  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses) + p.subagents.map(s=>agentHtml(s,statuses,true)).join('')).join('');
+  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage) + p.subagents.map(s=>agentHtml(s,statuses,true,usage)).join('')).join('');
 }
 async function createRun(){
   const task = document.getElementById('task').value;
@@ -123,15 +132,16 @@ async function decide(approvalId, decision){
 async function poll(){
   if (!currentRunId) return;
   const run = await api(`/api/runs/${currentRunId}`);
-  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
-  renderTree(run.agents, run.agent_status || {});
+  const usage = run.token_usage || {agents:{}, total:null};
+  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + tokensHtml(usage.total, true) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  renderTree(run.agents, run.agent_status || {}, usage.agents || {});
   const pending = (run.approvals||[]).filter(a=>a.status==='pending');
   document.getElementById('approvals').innerHTML = pending.map(a=>`
     <div class="approval"><span class="orange">approval required</span>\n${esc(a.agent_id)} → ${esc(a.action)}\n${esc(JSON.stringify(a.payload,null,2))}
     <p><button class="primary" onclick="decide('${a.id}','approved')">Approve</button>
     <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');
   document.getElementById('events').innerHTML = (run.events||[]).map(e=>`
-    <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');
+    <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.usage?tokensHtml(e.data.usage, true):''}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');
   if (['completed','failed','cancelled'].includes(run.status)) clearInterval(timer);
 }
 loadMeta().catch(err => document.getElementById('meta').textContent = err.message);

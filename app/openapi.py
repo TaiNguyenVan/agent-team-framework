@@ -69,7 +69,7 @@ OPENAPI = {
         },
         "/api/runs/{run_id}": {
             "get": {
-                "summary": "Get run detail, events, approvals, and agent status",
+                "summary": "Get run detail, events, approvals, agent status, and token usage",
                 "parameters": [
                     {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],

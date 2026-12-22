@@ -164,8 +164,39 @@ Các trường chính:
 | `approvals` | Toàn bộ approval của run |
 | `agent_status` | Trạng thái từng agent trong bộ nhớ |
 | `agents` | Cây agent để dashboard render |
+| `token_usage` | Số token theo từng agent và tổng của run, xem bên dưới |
 
 Trả `404` nếu không tìm thấy run.
+
+### Token usage
+
+`token_usage` có dạng:
+
+```json
+{
+  "agents": {
+    "developer": {
+      "input_tokens": 1349,
+      "output_tokens": 125,
+      "total_tokens": 1474,
+      "model_calls": 2,
+      "estimated": false
+    }
+  },
+  "total": {
+    "input_tokens": 3380,
+    "output_tokens": 297,
+    "total_tokens": 3677,
+    "model_calls": 6,
+    "estimated": false
+  }
+}
+```
+
+- Số token lấy từ trường `usage` mà endpoint trả về (`prompt_tokens`/`completion_tokens`, hoặc `input_tokens`/`output_tokens`).
+- Khi endpoint không trả `usage`, và luôn luôn ở mock mode, số token được ước tính khoảng 4 ký tự một token. Khi đó `estimated` là `true` và dashboard ghi "(ước tính)".
+- `model_calls` là số lần gọi model của agent đó, kể cả các vòng tool call.
+- Agent đã xong được tính từ event `AGENT_FINISHED`, nên tổng vẫn còn sau khi restart server. Agent đang chạy được cập nhật sau mỗi lần gọi model.
 
 ## GET /api/runs/{run_id}/events
 
@@ -262,12 +293,12 @@ http://127.0.0.1:8765/docs/architecture.md
 | Type | Ý nghĩa |
 |---|---|
 | `RUN_STARTED` | Run bắt đầu |
-| `RUN_FINISHED` | Run hoàn thành |
-| `RUN_ERROR` | Run lỗi |
+| `RUN_FINISHED` | Run hoàn thành, `data.usage` chứa tổng token của run |
+| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
-| `RUN_CANCELLED` | Run đã hủy |
+| `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
 | `AGENT_STARTED` | Agent bắt đầu stage |
-| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff |
+| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent |
 | `TOOL_CALL_STARTED` | Agent gọi tool |
 | `TOOL_CALL_FINISHED` | Tool chạy xong |
 | `TOOL_CALL_ERROR` | Tool lỗi |

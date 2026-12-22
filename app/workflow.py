@@ -10,6 +10,7 @@ from .config import Settings
 from .provider import build_provider
 from .store import Store
 from .tools import ToolError, ToolExecutor, is_valid_git_target
+from . import usage as token_usage
 from .workflows import (
     DEFAULT_WORKFLOW,
     WORKFLOWS,
@@ -35,6 +36,8 @@ class WorkflowManager:
         self._approval_waiters: dict[str, threading.Event] = {}
         self._approval_decisions: dict[str, bool] = {}
         self._agent_status: dict[str, dict[str, str]] = {}
+        # run_id -> agent_id -> token usage, updated after every model call.
+        self._agent_usage: dict[str, dict[str, dict[str, Any]]] = {}
         self._lock = threading.Lock()
 
     def create_run(
@@ -86,8 +89,30 @@ class WorkflowManager:
         with self._lock:
             statuses = dict(self._agent_status.get(run_id, {}))
         run["agent_status"] = statuses
+        run["token_usage"] = self.get_token_usage(run_id, run["events"])
         run["agents"] = agent_tree()
         return run
+
+    def get_token_usage(self, run_id: str, events: list[dict] | None = None) -> dict:
+        """Token usage per agent and run total; see app/usage.py."""
+        if events is None:
+            events = self.store.list_events(run_id)
+        with self._lock:
+            live = {
+                agent_id: dict(usage)
+                for agent_id, usage in self._agent_usage.get(run_id, {}).items()
+            }
+        return token_usage.summarize(events, live)
+
+    def _record_usage(self, run_id: str, agent_id: str, call: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            agents = self._agent_usage.setdefault(run_id, {})
+            total = agents.setdefault(agent_id, token_usage.empty_usage())
+            token_usage.add_call(total, call)
+            return dict(total)
+
+    def _run_total_usage(self, run_id: str) -> dict[str, Any]:
+        return self.get_token_usage(run_id)["total"]
 
     def list_runs(self) -> list[dict]:
         return self.store.list_runs()
@@ -198,13 +223,22 @@ class WorkflowManager:
 
             result = context.get(workflow.result_agent, "")
             self.store.update_run(run_id, status="completed", result=result)
-            self.store.add_event(run_id, "RUN_FINISHED", "Run completed")
+            self.store.add_event(
+                run_id,
+                "RUN_FINISHED",
+                "Run completed",
+                data={"usage": self._run_total_usage(run_id)},
+            )
         except InterruptedError as exc:
             self.store.update_run(run_id, status="cancelled", error=str(exc))
-            self.store.add_event(run_id, "RUN_CANCELLED", str(exc))
+            self.store.add_event(
+                run_id, "RUN_CANCELLED", str(exc), data={"usage": self._run_total_usage(run_id)}
+            )
         except Exception as exc:
             self.store.update_run(run_id, status="failed", error=str(exc))
-            self.store.add_event(run_id, "RUN_ERROR", str(exc))
+            self.store.add_event(
+                run_id, "RUN_ERROR", str(exc), data={"usage": self._run_total_usage(run_id)}
+            )
 
     def _run_agent(
         self,
@@ -255,10 +289,15 @@ class WorkflowManager:
         tool_schemas = executor.schemas_for(tools) if tools else None
 
         final_content = ""
+        agent_usage = token_usage.empty_usage()
         for _step in range(self.settings.max_tool_steps + 1):
             if self._is_cancelled(run_id):
                 raise InterruptedError("Run cancelled by user")
             result = self.provider.chat(messages, tools=tool_schemas)
+            call_usage = getattr(result, "usage", None) or token_usage.estimate_call_usage(
+                messages, tool_schemas, result.content, result.tool_calls
+            )
+            agent_usage = self._record_usage(run_id, agent_id, call_usage)
             if result.content:
                 final_content = result.content
             if not result.tool_calls:
@@ -319,6 +358,6 @@ class WorkflowManager:
             "AGENT_FINISHED",
             f"{agent.name} finished",
             agent_id=agent_id,
-            data={"output": final_content},
+            data={"output": final_content, "usage": agent_usage},
         )
         return final_content

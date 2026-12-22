@@ -37,6 +37,7 @@ Settings come only from environment variables (`app/config.py`); `.env` files ar
 - **Tool loop:** `_run_agent` calls the provider until it returns no `tool_calls` or `max_tool_steps` is reached. Tool exceptions are returned to the model as text rather than failing the run; provider errors fail the run.
 - **Approvals:** for tools in `APPROVAL_REQUIRED`, `ToolExecutor.execute` calls back into `WorkflowManager._request_approval`, which blocks the run thread on a `threading.Event` until the HTTP approve endpoint sets it, the run is cancelled, or the approval times out.
 - **State:** runs, events and approvals are in SQLite, but agent statuses, cancel flags and approval waiters exist only in memory. Runs in progress are not recovered after a server restart.
+- **Token usage:** after every model call `_run_agent` records the endpoint's reported `usage` (`ChatResult.usage`), or, when there is none (always in mock mode), an estimate of about 4 characters per token marked `estimated`. Per-agent totals go into `AGENT_FINISHED` `data.usage`, the run total into `RUN_FINISHED`/`RUN_ERROR`/`RUN_CANCELLED`, and `get_run_detail` returns `token_usage`, built by `app/usage.py` from those events plus in-memory counts for the agent still running.
 - **Events:** the workflow reports progress through `store.add_event`. The dashboard polls; `/api/runs/{id}/stream` serves the same events over SSE. Event type names are deliberately close to AG-UI for a future adapter, so keep them stable.
 
 ## Extending
