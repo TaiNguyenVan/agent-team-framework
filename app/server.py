@@ -80,9 +80,24 @@ def make_handler(manager: WorkflowManager, settings: Settings):
         def _reject_if_unsafe(self, method: str) -> bool:
             reason = request_rejection(self.headers, method, settings.port)
             if reason:
+                self._discard_body()
                 self._send_json({"error": reason}, 403)
                 return True
             return False
+
+        def _discard_body(self) -> None:
+            """Read and drop an unread request body before answering.
+
+            Closing a socket with unread data makes Windows reset the
+            connection, so the client may never see the error response.
+            """
+            self.close_connection = True
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return
+            if 0 < length <= MAX_BODY_BYTES:
+                self.rfile.read(length)
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length") or 0)
