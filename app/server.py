@@ -13,7 +13,7 @@ from .agents import agent_tree
 from .config import Settings
 from .dashboard import DASHBOARD_HTML
 from .openapi import OPENAPI
-from .workflow import WorkflowManager
+from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
 from .workflows import workflow_list
 
 DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
@@ -175,8 +175,13 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/cancel", path):
                     run = manager.cancel_run(match.group(1))
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/resume", path):
+                    run = manager.resume_run(match.group(1))
+                    self._send_json(run or {"error": "run not found"}, 200 if run else 404)
                 else:
                     self._send_json({"error": "not found"}, 404)
+            except RunNotResumable as exc:
+                self._send_json({"error": str(exc)}, 409)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)
             except Exception as exc:
@@ -202,7 +207,7 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                     self.wfile.write(f"event: {event['type']}\ndata: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
                 current = manager.store.get_run(run_id)
-                if current and current["status"] in {"completed", "failed", "cancelled"}:
+                if current and current["status"] in FINAL_STATUSES:
                     # One final drain in case events arrived after status change.
                     events = manager.store.list_events(run_id, after_id=last_id)
                     if not events:

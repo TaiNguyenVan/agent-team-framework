@@ -19,10 +19,11 @@ if __name__ == "__main__":
 |---|---|---|
 | `app/config.py` | Đọc biến môi trường, mock/company mode | Thêm profile, model, timeout, workspace |
 | `app/agents.py` | Định nghĩa agent, prompt, tool quyền, workflow | Thêm/sửa vai trò hoặc thứ tự stage |
-| `app/provider.py` | Gọi AI | Thêm Claude, gateway đặc biệt, streaming |
+| `app/provider.py` | Gọi AI, streaming, phân loại lỗi có thử lại được không | Thêm Claude, gateway đặc biệt |
+| `app/retry.py` | Lỗi nào thử lại, chờ bao lâu (backoff, `Retry-After`) | Đổi chính sách retry |
 | `app/tools.py` | Tool file/shell và sandbox | Thêm MCP/tool mới, diff/patch |
-| `app/store.py` | SQLite runs/events/approvals | Thêm memory, cost, session, profile |
-| `app/workflow.py` | Điều phối team, approval, cancel | Song song hóa, vòng lặp sửa lỗi |
+| `app/store.py` | SQLite runs/events/approvals/checkpoints | Thêm memory, cost, session, profile |
+| `app/workflow.py` | Điều phối team, approval, cancel, retry, checkpoint, Resume, heartbeat | Song song hóa, vòng lặp sửa lỗi |
 | `app/server.py` | HTTP routes, SSE, docs | Thêm endpoint/auth |
 | `app/dashboard.py` | UI tối thiểu | Nối Agent Tree Dashboard đầy đủ |
 | `app/openapi.py` | Mô tả API | Cập nhật khi thêm endpoint |
@@ -37,7 +38,7 @@ if __name__ == "__main__":
 6. Provider trả text hoặc `tool_calls`.
 7. Nếu có tool call, `ToolExecutor` kiểm tra quyền/sandbox/approval rồi chạy tool.
 8. Tool result được gửi lại cho model.
-9. Output cuối của agent được lưu thành event `AGENT_FINISHED`.
+9. Output cuối của agent được lưu thành event `AGENT_FINISHED` và checkpoint của bước.
 10. Output của `result_agent` của workflow (hiện đều là QA) thành `result` của run.
 
 ## 4. Thêm hoặc sửa agent
@@ -87,9 +88,11 @@ Dashboard và `GET /api/workflows` tự hiện workflow mới; `test_workflows_a
 Provider cần một method:
 
 ```python
-def chat(self, messages, tools=None) -> ChatResult:
+def chat(self, messages, tools=None, on_activity=None) -> ChatResult:
     ...
 ```
+
+`on_activity(chars, streaming)` là tùy chọn: gọi nó mỗi khi nhận được dữ liệu để dashboard biết agent vẫn đang làm việc. Provider không có tham số này vẫn chạy được, chỉ không có heartbeat. Khi lỗi, raise `ProviderError(..., retryable=True)` cho lỗi tạm thời để workflow tự thử lại; lỗi khác để `retryable=False`.
 
 `ChatResult` gồm:
 

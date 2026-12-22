@@ -9,7 +9,7 @@ OPENAPI = {
     "paths": {
         "/health": {
             "get": {
-                "summary": "Health and safe runtime settings, including max_run_tokens",
+                "summary": "Health and safe runtime settings, including max_run_tokens, stream, retries and the stuck threshold",
                 "responses": {"200": {"description": "Service is running"}},
             }
         },
@@ -69,7 +69,8 @@ OPENAPI = {
         },
         "/api/runs/{run_id}": {
             "get": {
-                "summary": "Get run detail, events, approvals, agent status, and token usage",
+                "summary": "Get run detail, events, approvals, agent status, token usage, "
+                "checkpoints, resumability and live agent activity",
                 "parameters": [
                     {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],
@@ -120,6 +121,21 @@ OPENAPI = {
                     },
                 },
                 "responses": {"200": {"description": "Approval decided"}},
+            }
+        },
+        "/api/runs/{run_id}/resume": {
+            "post": {
+                "summary": "Resume a failed, cancelled or interrupted run from its first unfinished step",
+                "description": "Outputs and approvals of finished steps are reused; the unfinished step "
+                "starts over from its beginning.",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "Run resumed; run detail"},
+                    "404": {"description": "Run not found"},
+                    "409": {"description": "Run is in progress, completed, or has nothing left to run"},
+                },
             }
         },
         "/api/runs/{run_id}/cancel": {

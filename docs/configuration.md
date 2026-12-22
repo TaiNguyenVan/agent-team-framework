@@ -19,7 +19,12 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_DB` | `data/agent-team.db` | File SQLite |
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự reject |
 | `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng tool tối đa cho một agent |
-| `AGENT_REQUEST_TIMEOUT` | `180` | Timeout một request tới AI, tính bằng giây |
+| `AGENT_REQUEST_TIMEOUT` | `180` | Số giây tối đa không nhận được dữ liệu nào từ AI. Khi streaming, tính từ lần cuối nhận dữ liệu chứ không phải tổng thời gian; khi không streaming, cả câu trả lời phải về trong thời gian này |
+| `AGENT_STREAM` | `1` | Yêu cầu endpoint stream câu trả lời. Endpoint không hỗ trợ thì tự gọi lại không streaming. `0` để tắt |
+| `AGENT_MAX_RETRIES` | `3` | Số lần thử lại khi gọi model lỗi tạm thời (lỗi mạng, timeout, HTTP 408, 429, 5xx). `0` là không thử lại |
+| `AGENT_RETRY_BASE_DELAY` | `2` | Số giây chờ trước lần thử lại đầu, tăng gấp đôi mỗi lần, có jitter |
+| `AGENT_RETRY_MAX_DELAY` | `60` | Số giây chờ tối đa giữa hai lần thử lại |
+| `AGENT_STUCK_AFTER` | `90` | Dashboard cảnh báo agent có thể bị treo khi không nhận được dữ liệu từ model quá số giây này |
 | `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
 
 ## Giới hạn token mỗi run
@@ -31,6 +36,16 @@ $env:AGENT_MAX_RUN_TOKENS = "500000"
 ```
 
 Hệ thống kiểm tra sau mỗi lần gọi model, nên run có thể vượt giới hạn tối đa một lần gọi. Khi chạm giới hạn, tool mà lần gọi đó yêu cầu không được chạy, agent đang chạy có trạng thái `stopped`, run chuyển sang `failed` với event `RUN_ERROR` có `data.reason = "token_limit"`. Ở mock mode, số token là số ước tính.
+
+## Retry, timeout và phát hiện treo
+
+Mỗi lần gọi model bị lỗi tạm thời được thử lại tối đa `AGENT_MAX_RETRIES` lần. Lỗi tạm thời là lỗi mạng, timeout, câu trả lời stream bị cắt giữa chừng, và HTTP 408, 429, 5xx (trừ 501, 505). Lỗi khác như 400, 401, 404 không được thử lại vì gọi lại cũng sẽ lỗi.
+
+Thời gian chờ tăng gấp đôi sau mỗi lần (2, 4, 8 giây...), tối đa `AGENT_RETRY_MAX_DELAY`, cộng một phần ngẫu nhiên để nhiều run không cùng gọi lại một lúc. Nếu server trả header `Retry-After`, hệ thống chờ đúng thời gian đó; nếu server đòi chờ hơn 10 phút thì run dừng luôn. Mỗi lần thử lại có event `MODEL_CALL_RETRY`, và bấm Cancel trong lúc chờ sẽ hủy ngay.
+
+Khi `AGENT_STREAM=1` (mặc định), model trả từng phần câu trả lời. `AGENT_REQUEST_TIMEOUT` lúc này tính khoảng lặng giữa hai lần nhận dữ liệu, nên một bước suy nghĩ hay viết lâu không bị coi là timeout miễn là dữ liệu vẫn đến. Text suy nghĩ của model reasoning (`reasoning_content`) và dòng keep-alive cũng được tính là có tín hiệu.
+
+Dashboard hiện cho agent đang chạy: đang làm gì (gọi model, chạy tool, chờ duyệt, chờ thử lại), số ký tự đã nhận và "tín hiệu cuối N giây trước". Quá `AGENT_STUCK_AFTER` giây không có dữ liệu từ model thì có cảnh báo "có thể bị treo". Chờ duyệt hoặc tool đang chạy không bị tính là treo. Khi tắt streaming, dữ liệu chỉ đến lúc câu trả lời xong, nên câu trả lời dài cũng sẽ hiện cảnh báo này.
 
 ## Mock mode
 
