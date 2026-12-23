@@ -12,6 +12,7 @@ from .diffs import write_diff
 from .sandbox import CommandPolicy, CommandRefused, RunSandbox, SandboxUnavailable
 
 ApprovalCallback = Callable[[str, str, dict[str, Any]], bool]
+QuestionCallback = Callable[[str, dict[str, Any]], "str | None"]
 
 TOOL_SCHEMAS: dict[str, dict] = {
     "list_files": {
@@ -49,6 +50,30 @@ TOOL_SCHEMAS: dict[str, dict] = {
                     "path": {"type": "string", "default": "."},
                 },
                 "required": ["query"],
+            },
+        },
+    },
+    "ask_user": {
+        "type": "function",
+        "function": {
+            "name": "ask_user",
+            "description": (
+                "Ask the user one short question and wait for the answer. Use it only when "
+                "something unclear would change your result and the task, the prior analysis "
+                "and the workspace cannot settle it. Otherwise state an assumption. The user "
+                "may skip the question; then record an assumption and continue."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string", "description": "One question, plain words."},
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Up to 6 short answers the user can pick; optional.",
+                    },
+                },
+                "required": ["question"],
             },
         },
     },
@@ -135,6 +160,10 @@ TOOL_SCHEMAS: dict[str, dict] = {
 }
 
 APPROVAL_REQUIRED = {"write_file", "run_command"}
+# ask_user waits for the user like an approval, but changes nothing.
+QUESTION_MAX_CHARS = 1000
+QUESTION_MAX_OPTIONS = 6
+ANSWER_MAX_CHARS = 10_000
 
 # A ref or a range such as "main...dev" or "HEAD~1..HEAD". The first
 # character may not be "-", so a target can never be read as a git option.
@@ -308,6 +337,7 @@ class ToolExecutor:
         mcp_tools: dict | None = None,
         sandbox_require: bool = False,
         read_only: bool = False,
+        question_callback: QuestionCallback | None = None,
     ):
         self.workspace = workspace.resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -326,6 +356,9 @@ class ToolExecutor:
         # every tool that needs approval, even one granted by mistake, before
         # the user is asked. The step's tool grant already leaves them out.
         self.read_only = read_only
+        # ask_user: (agent_id, {"question", "options"}) -> the answer, or None
+        # when the user skipped it or it timed out. None: no one to ask.
+        self.question_callback = question_callback
 
     def schemas_for(self, names: tuple[str, ...]) -> list[dict]:
         return [
@@ -404,8 +437,30 @@ class ToolExecutor:
             if not approved:
                 return f"User rejected {name}. Do not retry the same action without a new plan."
 
+        if name == "ask_user":
+            return self._ask_user(agent_id, **arguments)
         method = getattr(self, f"_tool_{name}")
         return method(**arguments)
+
+    def _ask_user(self, agent_id: str, question: str = "", options: list | None = None) -> str:
+        if self.question_callback is None:
+            raise ToolError("ask_user is not available here; state an assumption instead")
+        if not isinstance(question, str) or not question.strip():
+            raise ToolError("ask_user needs a question")
+        if len(question) > QUESTION_MAX_CHARS:
+            raise ToolError(f"ask_user: keep the question under {QUESTION_MAX_CHARS} characters")
+        if options is None:
+            options = []
+        if not isinstance(options, list) or not all(isinstance(o, str) for o in options):
+            raise ToolError("ask_user: options must be a list of strings")
+        options = [o.strip()[:200] for o in options if o.strip()][:QUESTION_MAX_OPTIONS]
+        answer = self.question_callback(agent_id, {"question": question.strip(), "options": options})
+        if answer is None:
+            return (
+                "The user did not answer this question. Record a reasonable assumption, "
+                "say in your output that it is an assumption, and continue."
+            )
+        return f"The user answered: {answer}"
 
     def _resolve(self, relative_path: str) -> Path:
         candidate = (self.workspace / relative_path).resolve()

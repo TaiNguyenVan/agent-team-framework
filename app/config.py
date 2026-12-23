@@ -63,6 +63,9 @@ class Settings:
     # reports VERDICT: FAIL (workflows with a fix loop). 0: a FAIL ends the
     # run as failed at once.
     max_fix_attempts: int = 3
+    # Questions an agent may put to the user with ask_user in one run
+    # (analysis and brainstorming). 0: never ask, record assumptions.
+    max_questions: int = 3
     # With streaming: seconds with no data at all from the endpoint before a
     # call counts as timed out. Without streaming the whole answer must
     # arrive within it.
@@ -174,6 +177,7 @@ class Settings:
             approval_timeout_seconds=int(os.getenv("AGENT_APPROVAL_TIMEOUT", "3600")),
             max_tool_steps=max(int(os.getenv("AGENT_MAX_TOOL_STEPS", "8")), 0),
             max_fix_attempts=max(int(os.getenv("AGENT_MAX_FIX_ATTEMPTS", "3")), 0),
+            max_questions=max(int(os.getenv("AGENT_MAX_QUESTIONS", "3")), 0),
             request_timeout_seconds=request_timeout,
             max_run_tokens=max(int(os.getenv("AGENT_MAX_RUN_TOKENS", "0")), 0),
             stream=stream,
@@ -275,6 +279,7 @@ class Settings:
             "max_run_tokens": self.max_run_tokens,
             "max_tool_steps": self.max_tool_steps,
             "max_fix_attempts": self.max_fix_attempts,
+            "max_questions": self.max_questions,
             "stream": self.stream,
             "request_timeout_seconds": self.request_timeout_seconds,
             "max_retries": self.max_retries,

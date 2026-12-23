@@ -159,6 +159,8 @@ Every MCP tool waits for approval unless you list it under `read_only`. See [doc
 
 `code-review`, `analysis` and `brainstorming` are read-only: their steps get no tool that writes files or runs commands, and a call to one is refused without asking you, whatever the model asks for. The result is a Markdown report, shown on the dashboard and downloadable from `GET /api/runs/{id}/report`.
 
+In `analysis` and `brainstorming` an agent can ask you a question when something unclear would change its result (`ask_user`, at most `AGENT_MAX_QUESTIONS`, default 3, per run): the run waits, the question shows on the dashboard, and you answer or skip it (the agent then states an assumption). If you already have an analysis or plan, paste it into "Phân tích hoặc kế hoạch có sẵn" (API: `prior`), or press "Chạy tiếp từ kết quả này" on an earlier run (API: `continue_from`): the steps check each claim (CONFIRMED, REFUTED or UNVERIFIED, with file:line) before building on it.
+
 `code-review` needs a git `target` (such as `main...dev`) in a workspace that is the root of a git repository. Two runs that write never run at the same time on one workspace: the second waits (`queued`) until the first is done.
 
 ## Quality eval

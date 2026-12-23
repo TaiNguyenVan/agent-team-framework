@@ -18,7 +18,14 @@ from .store import Store
 from .sandbox import DockerSandbox, RunSandbox, database_label
 from .locks import WorkspaceLock
 from .mcp import McpManager, load_config as load_mcp_config
-from .tools import ToolError, ToolExecutor, command_env, find_secret_paths, is_valid_git_target
+from .tools import (
+    ANSWER_MAX_CHARS,
+    ToolError,
+    ToolExecutor,
+    command_env,
+    find_secret_paths,
+    is_valid_git_target,
+)
 from . import timing
 from . import usage as token_usage
 from .verdicts import FAIL, VERDICT_INSTRUCTION, parse_verdict
@@ -42,6 +49,14 @@ FINAL_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 # approved but without a recorded result: the command may already have run
 # (and had its effects) before the server stopped, so the user decides again.
 REPLAY_UNSAFE_TOOLS = frozenset({"run_command"})
+# Earlier analysis or planning a run starts from (create_run's prior or
+# continue_from). Its claims are checked, not trusted.
+PRIOR_MAX_CHARS = 50_000
+PRIOR_NOTE = (
+    "The user starts from this earlier work. Treat every claim in it as unverified until "
+    "you have checked it against the workspace, and build on what holds."
+)
+
 RESUME_NOTE = (
     "The server stopped after this command was approved and before its result was "
     "saved, so it may already have run. Approve only if running it again is safe."
@@ -308,8 +323,17 @@ class WorkflowManager:
             )
 
     def create_run(
-        self, task: str, workflow: str | None = None, target: str | None = None
+        self,
+        task: str,
+        workflow: str | None = None,
+        target: str | None = None,
+        prior: str | None = None,
+        continue_from: str | None = None,
     ) -> dict:
+        """Start a run. ``prior`` is earlier analysis or planning the user
+        brings; ``continue_from`` names a finished run whose result is used
+        the same way. Every agent sees it, and the analysis and brainstorming
+        steps check its claims before building on them."""
         task = task.strip()
         if not task:
             raise ValueError("task must not be empty")
@@ -329,7 +353,25 @@ class WorkflowManager:
             except ToolError as exc:
                 raise ValueError(f"workflow {definition.id!r} needs a git workspace: {exc}") from exc
 
-        run = self.store.create_run(task, definition.id, target)
+        prior = (prior or "").strip() or None
+        parent_id = (continue_from or "").strip() or None
+        if parent_id:
+            parent = self.store.get_run(parent_id)
+            if parent is None:
+                raise ValueError(f"run to continue not found: {parent_id!r}")
+            result = (parent.get("result") or "").strip()
+            if not result:
+                raise ValueError(f"run {parent_id} has no result to continue from yet")
+            parts = [f"## Result of run {parent_id} ({parent.get('workflow')})\n\n{result}"]
+            if prior:
+                parts.append(f"## From the user\n\n{prior}")
+            prior = "\n\n".join(parts)
+        if prior and len(prior) > PRIOR_MAX_CHARS:
+            raise ValueError(
+                f"prior analysis is too long ({len(prior)} characters, at most {PRIOR_MAX_CHARS})"
+            )
+
+        run = self.store.create_run(task, definition.id, target, prior=prior, parent_run_id=parent_id)
         self._start(run["id"], task, definition, target, start_index=0, context={})
         return self.get_run_detail(run["id"])  # type: ignore[return-value]
 
@@ -794,8 +836,27 @@ class WorkflowManager:
         self.store.add_event(run_id, "RUN_CANCEL_REQUESTED", "Cancellation requested")
         return self.get_run_detail(run_id)
 
-    def decide_approval(self, run_id: str, approval_id: str, decision: str) -> dict | None:
-        approval = self.store.decide_approval(run_id, approval_id, decision)
+    def decide_approval(
+        self, run_id: str, approval_id: str, decision: str, answer: str | None = None
+    ) -> dict | None:
+        """Approve or reject a pending action. For an ask_user question,
+        ``approved`` with ``answer`` answers it and ``rejected`` skips it."""
+        existing = self.store.get_approval(approval_id)
+        if existing and existing["run_id"] == run_id and existing["status"] == "pending":
+            if existing["action"] == "ask_user":
+                if decision == "approved":
+                    answer = answer.strip() if isinstance(answer, str) else ""
+                    if not answer:
+                        raise ValueError("answer must not be empty; reject the question to skip it")
+                    if len(answer) > ANSWER_MAX_CHARS:
+                        raise ValueError(f"answer is too long (at most {ANSWER_MAX_CHARS} characters)")
+                else:
+                    answer = None
+            elif answer is not None:
+                raise ValueError("answer is only for ask_user questions")
+        else:
+            answer = None
+        approval = self.store.decide_approval(run_id, approval_id, decision, answer=answer)
         if not approval:
             return None
         with self._lock:
@@ -808,7 +869,8 @@ class WorkflowManager:
             "APPROVAL_DECIDED",
             f"Approval {decision}: {approval['action']}",
             agent_id=approval["agent_id"],
-            data={"approval_id": approval_id, "decision": decision},
+            data={"approval_id": approval_id, "decision": decision,
+                  **({"answer": answer} if answer is not None else {})},
         )
         return approval
 
@@ -828,11 +890,15 @@ class WorkflowManager:
         action: str,
         payload: dict[str, Any],
         journal: tuple[int, int, int] | None = None,
+        created: dict[str, Any] | None = None,
     ) -> bool:
         """Ask the user and wait. ``journal`` is (step_index, turn, index) of
-        the tool call, so the request and the user's decision are journaled."""
+        the tool call, so the request and the user's decision are journaled.
+        ``created`` gets the new approval's id (ask_user reads the answer)."""
         approval = self.store.create_approval(run_id, agent_id, action, payload)
         approval_id = approval["id"]
+        if created is not None:
+            created["approval_id"] = approval_id
         if journal:
             step_index, turn, index = journal
             self.store.append_journal(
@@ -851,7 +917,11 @@ class WorkflowManager:
         self.store.add_event(
             run_id,
             "APPROVAL_REQUESTED",
-            f"{agent_id} requests approval for {action}",
+            (
+                f"{agent_id} asks the user: {payload.get('question', '')}"
+                if action == "ask_user"
+                else f"{agent_id} requests approval for {action}"
+            ),
             agent_id=agent_id,
             data={"approval": approval},
         )
@@ -1484,11 +1554,15 @@ class WorkflowManager:
             f"## Output from {previous_id}\n{output[:6000]}"
             for previous_id, output in context.items()
         )
+        prior_work = (self.store.get_run(run_id) or {}).get("prior")
         stage = stage_title + (f"\n\n{step.instructions}" if step.instructions else "")
+        if prior_work and step.prior_instructions:
+            stage += f"\n\n{step.prior_instructions}"
         user_prompt = (
             f"# User task\n{task}\n\n"
             f"# Workflow\n{workflow.name}: {workflow.description}\n\n"
             + (f"# Review target\n{target}\n\n" if target else "")
+            + (f"# Prior analysis or plan\n{PRIOR_NOTE}\n\n{prior_work}\n\n" if prior_work else "")
             + f"# Your stage\n{stage}\n\n"
             + (fix_note(fix, agent_id, workflow.fix_loop.fixer) if fix and workflow.fix_loop else "")
             + f"# Prior team outputs\n{prior or '(none yet)'}\n\n"
@@ -1524,7 +1598,8 @@ class WorkflowManager:
             asked = time.monotonic()
             try:
                 decision = self._request_approval(
-                    run_id, aid, action, payload, journal=approval_plan.get("journal")
+                    run_id, aid, action, payload, journal=approval_plan.get("journal"),
+                    created=approval_plan,
                 )
             finally:
                 # Time spent waiting for the user is not the tool's time.
@@ -1535,6 +1610,23 @@ class WorkflowManager:
                 # Not the user's answer: leave the call unrecorded so a resume asks again.
                 raise InterruptedError("Run cancelled by user")
             return decision
+
+        def ask(aid: str, payload: dict[str, Any]) -> str | None:
+            """ask_user: wait for the user's answer like an approval, so the
+            question survives a restart and a resume reuses the answer."""
+            if approval_plan.get("preset") is None:
+                asked = sum(
+                    1 for a in self.store.list_approvals(run_id) if a["action"] == "ask_user"
+                )
+                if asked >= self.settings.max_questions:
+                    raise ToolError(
+                        f"No more questions in this run (AGENT_MAX_QUESTIONS="
+                        f"{self.settings.max_questions}). State an assumption and continue."
+                    )
+            if not approve(aid, "ask_user", payload):
+                return None
+            stored = self.store.get_approval(approval_plan.get("approval_id") or "")
+            return ((stored or {}).get("answer") or "").strip() or None
 
         tools = effective_tools(workflow, step, agent)
         mcp_tools = (
@@ -1559,6 +1651,7 @@ class WorkflowManager:
             mcp_tools={t.name: t for t in mcp_tools},
             sandbox_require=self.settings.sandbox == "docker" and self.settings.sandbox_require,
             read_only=workflow.read_only,
+            question_callback=ask,
         )
         tool_schemas = executor.schemas_for(tools) if tools else None
         replay = self._open_journal(run_id, step_index, agent_id, _fingerprint(messages, tools))

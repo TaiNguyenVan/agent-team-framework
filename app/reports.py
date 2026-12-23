@@ -33,6 +33,10 @@ def run_report(run: dict) -> str | None:
     ]
     if run.get("target"):
         lines.append(f"- Target: `{run['target']}`")
+    if run.get("parent_run_id"):
+        lines.append(f"- Continues run `{run['parent_run_id']}`")
+    elif run.get("prior"):
+        lines.append("- Started from a prior analysis or plan given by the user")
     if run.get("status") != "completed":
         # verification_failed: the result is the failing gate's report.
         lines.append(f"- Note: the run did not complete ({run.get('error') or run.get('status')}).")

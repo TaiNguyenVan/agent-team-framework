@@ -142,17 +142,35 @@ class Store:
                 )
             if "target" not in columns:
                 conn.execute("ALTER TABLE runs ADD COLUMN target TEXT")
+            # A prior analysis or plan the run starts from, and the run it
+            # continues (its result is copied into prior).
+            if "prior" not in columns:
+                conn.execute("ALTER TABLE runs ADD COLUMN prior TEXT")
+            if "parent_run_id" not in columns:
+                conn.execute("ALTER TABLE runs ADD COLUMN parent_run_id TEXT")
+            # The user's answer to an ask_user question (an approval row).
+            approval_columns = {row["name"] for row in conn.execute("PRAGMA table_info(approvals)")}
+            if "answer" not in approval_columns:
+                conn.execute("ALTER TABLE approvals ADD COLUMN answer TEXT")
 
-    def create_run(self, task: str, workflow: str = "feature", target: str | None = None) -> dict:
+    def create_run(
+        self,
+        task: str,
+        workflow: str = "feature",
+        target: str | None = None,
+        prior: str | None = None,
+        parent_run_id: str | None = None,
+    ) -> dict:
         run_id = uuid.uuid4().hex[:12]
         now = utc_now()
         with self._connection() as conn:
             conn.execute(
                 """
-                INSERT INTO runs(id, task, status, workflow, target, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO runs(id, task, status, workflow, target, prior, parent_run_id,
+                                 created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (run_id, task, "queued", workflow, target, now, now),
+                (run_id, task, "queued", workflow, target, prior, parent_run_id, now, now),
             )
         return self.get_run(run_id)  # type: ignore[return-value]
 
@@ -265,10 +283,14 @@ class Store:
             "status": "pending",
             "created_at": now,
             "decided_at": None,
+            "answer": None,
         }
 
-    def decide_approval(self, run_id: str, approval_id: str, decision: str) -> dict | None:
-        """Decide a pending approval of this run.
+    def decide_approval(
+        self, run_id: str, approval_id: str, decision: str, answer: str | None = None
+    ) -> dict | None:
+        """Decide a pending approval of this run; ``answer`` is the user's
+        reply to an ask_user question.
 
         Returns None, and changes nothing, if no pending approval with this
         id belongs to the run.
@@ -279,10 +301,10 @@ class Store:
         with self._connection() as conn:
             cursor = conn.execute(
                 """
-                UPDATE approvals SET status = ?, decided_at = ?
+                UPDATE approvals SET status = ?, decided_at = ?, answer = ?
                 WHERE id = ? AND run_id = ? AND status = 'pending'
                 """,
-                (decision, now, approval_id, run_id),
+                (decision, now, answer, approval_id, run_id),
             )
             if cursor.rowcount == 0:
                 return None

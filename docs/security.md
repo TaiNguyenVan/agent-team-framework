@@ -57,6 +57,8 @@ Nếu `COMPANY_AI_BASE_URL` là `http://`, API key và toàn bộ prompt (gồm 
 
 ### Review code không tin cậy
 
+Phần việc có sẵn (`prior`, `continue_from`) cũng là dữ liệu vào cho model: một kết quả cũ chứa nội dung lấy từ code có thể chứa prompt injection. Agent được dặn coi mọi nhận định trong đó là chưa kiểm chứng, và workflow chỉ đọc vẫn không sửa được gì. Câu trả lời `ask_user` là lời của bạn và đi thẳng vào prompt.
+
 Khi chạy `code-review` trên repo của người khác, nội dung diff và code có thể chứa prompt injection. Workflow này chỉ đọc nên không thể sửa file hay chạy lệnh, nhưng output review vẫn có thể bị dẫn dắt; đối chiếu với diff thật trước khi tin kết luận.
 
 ### Dữ liệu công ty
