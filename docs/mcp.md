@@ -45,6 +45,8 @@ Cùng dạng `mcpServers` mà nhiều MCP client dùng, thêm vài trường c�
 | `enabled` | `true` | `false` để tạm tắt server |
 | `allow_unsandboxed` | `false` | Xem phần Docker sandbox bên dưới |
 
+File phải là UTF-8; có BOM cũng được (Windows PowerShell 5.1 hay ghi kiểu này). File UTF-16, như `Out-File` ghi mặc định, bị từ chối kèm lời nhắn lưu lại bằng UTF-8.
+
 `${TÊN}` trong `env` và `headers` được thay bằng biến môi trường của server, nên token không phải nằm trong file.
 
 ## Agent thấy gì

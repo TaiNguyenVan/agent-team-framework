@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .jsonfiles import read_json_text
 from .replay import RecordingProvider, ReplayProvider, forget_recording
 from .verdicts import has_verdict_line
 
@@ -75,7 +76,7 @@ class Case:
 
     @classmethod
     def load(cls, path: Path) -> "Case":
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_json_text(path))
         if not isinstance(data, dict):
             raise ValueError(f"{path}: a case is a JSON object")
         case = cls(
@@ -314,12 +315,16 @@ def run_case(
     *,
     settings: Settings | None = None,
     keep: Path | None = None,
+    role_providers: dict[str, tuple[Any, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run ``case`` with ``provider`` in a fresh temporary workspace and score it.
 
     ``settings`` gives limits such as max_tool_steps; workspace, database and
     provider always come from the eval. Approvals are answered as the case's
     ``approve`` says. ``keep`` copies the final workspace there.
+    ``role_providers`` (agent id -> (provider, ModelChoice), as
+    routing.build_roles returns) answers those agents instead of
+    ``provider``, as AGENT_MODELS does in a normal run.
     """
     from .workflow import WorkflowManager  # imported late: the CLI loads fast
 
@@ -339,6 +344,7 @@ def run_case(
         )
         manager = WorkflowManager(run_settings)
         manager.provider = provider
+        manager.role_providers = dict(role_providers or {})
         started = time.monotonic()
         run = manager.create_run(case.task, case.workflow, case.target)
         run_id = run["id"]
@@ -394,16 +400,39 @@ def replay_case(case: Case, recording: Path, settings: Settings | None = None) -
 
 
 def record_case(
-    case: Case, provider, recording: Path, label: str, settings: Settings | None = None
+    case: Case,
+    provider,
+    recording: Path,
+    label: str,
+    settings: Settings | None = None,
+    role_providers: dict[str, tuple[Any, Any]] | None = None,
 ) -> dict[str, Any]:
+    """Run ``case`` and record every answer to ``recording``.
+
+    ``provider`` answers every agent that ``role_providers`` (from
+    routing.build_roles, i.e. AGENT_MODELS) does not route elsewhere. All
+    answers go to the same file; lines from a routed agent carry its
+    ``provider:model`` as their model.
+    """
     recording.parent.mkdir(parents=True, exist_ok=True)
     if recording.exists():
         recording.unlink()
     forget_recording(recording)
-    result = run_case(case, RecordingProvider(provider, recording, label=label), settings=settings)
+    wrapped: dict[int, RecordingProvider] = {}
+    roles: dict[str, tuple[Any, Any]] = {}
+    for agent_id, (inner, choice) in (role_providers or {}).items():
+        if id(inner) not in wrapped:
+            wrapped[id(inner)] = RecordingProvider(inner, recording, label=choice.label())
+        roles[agent_id] = (wrapped[id(inner)], choice)
+    result = run_case(
+        case,
+        RecordingProvider(provider, recording, label=label),
+        settings=settings,
+        role_providers=roles,
+    )
     result["drift"] = 0
     result["unused_answers"] = 0
-    result["models"] = [label]
+    result["models"] = sorted({label} | {choice.label() for _, choice in roles.values()})
     return result
 
 
@@ -526,12 +555,19 @@ def main(argv: list[str] | None = None, prog: str = "python -m app.evals") -> in
                 "no model is configured (mock mode); set AI_BASE_URL and AI_API_KEY, "
                 "or pass --allow-mock to record the mock provider"
             )
+        from . import routing
+        from .agents import AGENT_BY_ID
+
         live = replace(settings, record_path=None, replay_path=None)
         results = []
         for case in cases:
             print(f"recording {case.id}...", file=sys.stderr, flush=True)
             target = args.recordings / args.record / f"{case.id}.jsonl"
-            results.append(record_case(case, build_provider(live), target, args.record, settings))
+            # AGENT_MODELS: agents routed to another model are recorded with it.
+            roles = routing.build_roles(live, AGENT_BY_ID)
+            results.append(
+                record_case(case, build_provider(live), target, args.record, settings, role_providers=roles)
+            )
         report = {"labels": {args.record: {"summary": summarize(results), "results": results, "missing": []}}}
     else:
         report = evaluate(cases, args.recordings, args.label, settings)

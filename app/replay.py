@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .jsonfiles import read_json_text
 from .provider import ChatResult, ProviderError
 
 CASSETTE_VERSION = 1
@@ -116,7 +117,7 @@ def forget_recording(path: Path | str) -> None:
 def load_cassette(path: Path | str) -> dict[str, list[dict[str, Any]]]:
     """Recorded answers of ``path`` by agent, in the order they were recorded."""
     by_agent: dict[str, list[dict[str, Any]]] = {}
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(read_json_text(path).splitlines(), 1):
         if not line.strip():
             continue
         try:

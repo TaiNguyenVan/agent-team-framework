@@ -47,6 +47,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .jsonfiles import read_json_text
+
 PROTOCOL_VERSION = "2025-06-18"
 CLIENT_INFO = {"name": "agent-team-framework", "version": "0.2"}
 TOOL_PREFIX = "mcp__"
@@ -107,11 +109,13 @@ def load_config(path: Path | str, known_agents=None) -> list[McpServerConfig]:
     """Read AGENT_MCP_CONFIG. Raises ValueError with the problem."""
     path = Path(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_json_text(path))
     except OSError as exc:
         raise ValueError(f"AGENT_MCP_CONFIG: cannot read {path}: {exc}") from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"AGENT_MCP_CONFIG: {path} is not JSON: {exc}") from exc
+    except ValueError as exc:
+        if isinstance(exc, json.JSONDecodeError):
+            raise ValueError(f"AGENT_MCP_CONFIG: {path} is not JSON: {exc}") from exc
+        raise ValueError(f"AGENT_MCP_CONFIG: {exc}") from exc
     servers = data.get("mcpServers") if isinstance(data, dict) else None
     if not isinstance(servers, dict):
         raise ValueError("AGENT_MCP_CONFIG: the file needs an object 'mcpServers'")

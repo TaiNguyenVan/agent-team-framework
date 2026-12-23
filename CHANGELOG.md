@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `eval --record` now uses `AGENT_MODELS`: agents routed to another model are recorded with that model, not the default one.
+- `AGENT_MCP_CONFIG`, eval case files and recordings saved with a UTF-8 byte order mark (as Windows PowerShell 5.1 writes them) load; a UTF-16 file gets a clear error.
+
 ## 0.2.0 (2026-12-23)
 
 Packaging and the first release with a version tag.
