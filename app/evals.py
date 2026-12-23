@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
-from .replay import RecordingProvider, ReplayProvider
+from .replay import RecordingProvider, ReplayProvider, forget_recording
 from .verdicts import has_verdict_line
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -390,6 +390,7 @@ def record_case(
     recording.parent.mkdir(parents=True, exist_ok=True)
     if recording.exists():
         recording.unlink()
+    forget_recording(recording)
     result = run_case(case, RecordingProvider(provider, recording, label=label), settings=settings)
     result["drift"] = 0
     result["unused_answers"] = 0

@@ -115,6 +115,40 @@ Lưu ý về `AI_BASE_URL`:
 - Nếu gặp lỗi 404 với `https://HOST:PORT`, thử thêm `/v1`.
 - Dùng `https://` khi endpoint hỗ trợ, vì key và prompt (gồm code trong workspace) đi qua mạng.
 
+## Mỗi vai trò một model
+
+Mặc định mọi agent dùng cùng một model. `AGENT_MODELS` cho từng agent một model và provider riêng, ví dụ model rẻ cho PO và Scrum Master, model mạnh cho Developer:
+
+```powershell
+$env:AI_BASE_URL = "https://your-endpoint.example.com/v1"
+$env:AI_API_KEY = "..."
+$env:AI_MODEL = "deepseek-coder"            # model mặc định
+$env:ANTHROPIC_API_KEY = "..."              # chỉ cần khi có agent dùng Claude
+$env:AGENT_MODELS = "po=deepseek-chat,scrum-master=deepseek-chat,developer=anthropic:claude-opus-5-6"
+py -3 main.py
+```
+
+Mỗi mục là `agent=model` (provider mặc định) hoặc `agent=provider:model`; `*=...` đặt model cho mọi agent không được liệt kê. Provider:
+
+- `openai`: endpoint tương thích OpenAI (`AI_BASE_URL`, `AI_API_KEY`).
+- `anthropic`: Claude qua Anthropic Messages API (`ANTHROPIC_API_KEY`, hoặc `ANTHROPIC_AUTH_TOKEN` cho token dạng Bearer). Lấy API key trong Claude Console.
+- `mock`: mock provider.
+- Tên khác, ví dụ `local`: một endpoint nữa, cấu hình bằng `AGENT_PROVIDER_LOCAL_KIND` (`openai` hoặc `anthropic`), `AGENT_PROVIDER_LOCAL_BASE_URL`, `AGENT_PROVIDER_LOCAL_API_KEY`. Hữu ích khi model rẻ chạy ở một server khác, ví dụ Ollama.
+
+`AI_PROVIDER=anthropic` thì Claude là provider mặc định: chỉ cần `ANTHROPIC_API_KEY`, không cần `AI_BASE_URL`. Server không khởi động nếu một provider được dùng mà chưa có key, và `AGENT_MODELS` có tên agent không tồn tại.
+
+Dashboard hiện model trên thẻ từng agent và số token theo từng model trong panel Run. `GET /api/runs/{id}` trả `models` (model của từng agent) và `token_usage.by_model`.
+
+### Provider Anthropic
+
+- Gọi `POST {ANTHROPIC_BASE_URL}/v1/messages` với `anthropic-version: 2026-10-21`, stream mặc định (`AGENT_STREAM`).
+- Model mặc định `claude-opus-5-6` (`ANTHROPIC_MODEL`). `ANTHROPIC_EFFORT` (`low`, `medium`, `high`, `xhigh`, `max`; mặc định `medium`) chỉnh mức suy nghĩ; `off` để không gửi.
+- `max_tokens` là `ANTHROPIC_MAX_TOKENS` (64000) khi stream, `ANTHROPIC_MAX_TOKENS_NO_STREAM` (16000) khi không.
+- Với các model hỗ trợ, yêu cầu bị từ chối vì phân loại an toàn được API tự chạy lại trên model khác (`fallbacks: "default"`); `ANTHROPIC_FALLBACKS=0` để tắt. Yêu cầu vẫn bị từ chối thì bước đó lỗi, không thử lại.
+- Không gửi `temperature`: API version này không nhận.
+- Khối suy nghĩ (thinking) của Claude được gửi lại nguyên vẹn cùng kết quả tool trong cùng bước, và lưu vào nhật ký bước để Resume gửi lại đúng lịch sử.
+- HTTP 429, 5xx và 529 (quá tải) được thử lại như mọi provider.
+
 ## Cấu hình
 
 Mọi cấu hình đến từ biến môi trường; file `.env` không được tự đọc.
@@ -233,6 +267,8 @@ agent-team-framework/
 │   ├── workflow.py         # Điều phối agent, vòng gọi tool, approval
 │   ├── config.py           # Đọc cấu hình từ biến môi trường
 │   ├── provider.py         # Mock provider + provider tương thích OpenAI
+│   ├── anthropic_provider.py # Provider Anthropic (Claude)
+│   ├── routing.py          # Model và provider của từng agent (AGENT_MODELS)
 │   ├── tools.py            # Tool file/shell/git có giới hạn workspace và approval
 │   ├── store.py            # SQLite: runs/events/approvals
 │   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs

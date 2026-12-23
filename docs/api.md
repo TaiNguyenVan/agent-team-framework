@@ -185,6 +185,10 @@ Các trường chính:
 
 Trả `404` nếu không tìm thấy run.
 
+### Model của từng agent
+
+`models` là `provider:model` của từng agent trong workflow, ví dụ `{"po": "openai:deepseek-chat", "developer": "anthropic:claude-opus-5-6"}`, lấy từ event của run (`mock` ở mock mode, `replay` khi phát lại recording). Xem `AGENT_MODELS` trong [cấu hình](configuration.md).
+
 ### Token usage
 
 `token_usage` có dạng:
@@ -214,6 +218,7 @@ Trả `404` nếu không tìm thấy run.
 - Khi endpoint không trả `usage`, và luôn luôn ở mock mode, số token được ước tính khoảng 4 ký tự một token. Khi đó `estimated` là `true` và dashboard ghi "(ước tính)".
 - `model_calls` là số lần gọi model của agent đó, kể cả các vòng tool call.
 - Agent đã xong được tính từ event `AGENT_FINISHED`, nên tổng vẫn còn sau khi restart server. Agent đang chạy được cập nhật sau mỗi lần gọi model.
+- `by_model` cộng token theo `provider:model` (xem `models`), để so chi phí khi mỗi vai trò dùng một model. Provider Anthropic tính cả token đọc và ghi cache vào `input_tokens`.
 
 ### Diff của write_file
 
@@ -439,7 +444,7 @@ http://127.0.0.1:8765/docs/architecture.md
 
 | Type | Ý nghĩa |
 |---|---|
-| `RUN_STARTED` | Run bắt đầu |
+| `RUN_STARTED` | Run bắt đầu. `data.models` là model (`provider:model`) của từng agent trong workflow |
 | `RUN_FINISHED` | Run hoàn thành, `data.usage` chứa tổng token của run |
 | `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn. Khi lỗi từ model, `data.reason` là `provider_error`, kèm `data.retryable` và `data.status` (mã HTTP nếu có). Khi test/QA vẫn FAIL sau mọi lần sửa, `data.reason` là `verification_failed`, kèm `data.failed_agent`, `data.fix_attempts`, `data.max_fix_attempts` |
 | `FIX_ATTEMPT_STARTED` | Một gate báo FAIL, run quay lại Developer. `data.attempt`, `data.max_attempts`, `data.failed_agent`, `data.failed_step`, `data.from_step`, `data.report`, `data.previous_output` |
@@ -460,9 +465,9 @@ http://127.0.0.1:8765/docs/architecture.md
 | `MODEL_CALL_RETRY` | Gọi model lỗi tạm thời, sẽ thử lại. `data.attempt`, `data.max_attempts`, `data.delay_seconds`, `data.error`, `data.status`, `data.retry_after` |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
-| `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu) |
+| `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu), `data.model` là `provider:model` agent dùng |
 | `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.gate` (bước này có được hỏi VERDICT không), `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
-| `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage` |
+| `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage`, `data.model` |
 | `TOOL_CALL_STARTED` | Agent gọi tool |
 | `TOOL_CALL_FINISHED` | Tool chạy xong. `data.duration_ms` (không gồm chờ duyệt), `data.approval_wait_ms` (`null` nếu tool không cần duyệt), `data.turn` |
 | `TOOL_CALL_ERROR` | Tool lỗi. Cùng các trường thời gian như `TOOL_CALL_FINISHED` |

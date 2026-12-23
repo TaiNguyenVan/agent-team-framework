@@ -242,12 +242,12 @@ Provider là lớp duy nhất biết cách gọi model:
 
 - `MockProvider`: chạy demo/test, không gọi mạng.
 - `OpenAICompatibleProvider`: gọi `POST {base_url}/chat/completions` với `Authorization: Bearer ...`.
+- `AnthropicProvider` (`app/anthropic_provider.py`): gọi Anthropic Messages API, dịch message và tool call dạng OpenAI sang dạng Anthropic và ngược lại. Khối thinking của Claude đi theo message assistant trong `anthropic_content` (từ `ChatResult.extra`), được ghi vào nhật ký bước và gửi lại nguyên vẹn; provider OpenAI không bao giờ gửi trường này.
+- `ReplayProvider`/`RecordingProvider` (`app/replay.py`): phát lại hoặc ghi lại câu trả lời, cho eval.
 
-Nhờ tách provider, sau này có thể thêm:
+Mỗi agent có thể dùng model và provider riêng (`AGENT_MODELS`, `app/routing.py`). `WorkflowManager.provider` là provider mặc định; `role_providers` giữ provider của các agent được đặt model khác, và các agent cùng một lựa chọn dùng chung một provider. Event `AGENT_STARTED` và `MODEL_CALL_FINISHED` ghi `data.model` (`provider:model`), nên run cũ vẫn biết agent nào dùng model nào.
 
-- Claude/Anthropic provider cho profile Home.
-- Provider riêng nếu gateway công ty có header/format đặc biệt.
-- Model routing theo vai trò: model mạnh cho Architect/QA, model nhanh cho Researcher/Tester.
+Hướng tiếp: provider riêng nếu gateway công ty có header/format đặc biệt; chọn model theo độ khó của task.
 
 ## 9. Tools và approval
 

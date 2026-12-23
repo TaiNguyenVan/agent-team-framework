@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from .anthropic_provider import AnthropicConfig
+from .routing import Endpoint, ModelChoice, endpoint_from_env, parse_models, anthropic_config_from_env
 from .sandbox import CommandPolicy, DockerConfig, network_option
 
 SANDBOX_MODES = {"host", "docker"}
@@ -108,6 +110,14 @@ class Settings:
     record_path: Path | None = None
     # Answer every model call from this recording instead of a model.
     replay_path: Path | None = None
+    # Provider of agents that AGENT_MODELS does not route elsewhere
+    # (AI_PROVIDER): "openai", "anthropic" or a name from AGENT_PROVIDER_*.
+    default_provider: str = "openai"
+    # AGENT_MODELS: agent id (or "*") -> provider and model (app/routing.py).
+    models: dict[str, ModelChoice] = field(default_factory=dict)
+    # Endpoints other than "openai" (which uses base_url/api_key/model).
+    endpoints: dict[str, Endpoint] = field(default_factory=dict)
+    anthropic: AnthropicConfig = field(default_factory=AnthropicConfig)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -122,11 +132,29 @@ class Settings:
         api_key = os.getenv("COMPANY_AI_API_KEY") or os.getenv("AI_API_KEY") or ""
         model = os.getenv("COMPANY_AI_MODEL") or os.getenv("AI_MODEL") or "deepseek-coder"
 
+        from .agents import AGENT_BY_ID
+
+        default_provider = (os.getenv("AI_PROVIDER") or "openai").strip().lower()
+        models = parse_models(os.getenv("AGENT_MODELS"), default_provider)
+        unknown = sorted(a for a in models if a != "*" and a not in AGENT_BY_ID)
+        if unknown:
+            raise ValueError(
+                f"AGENT_MODELS names unknown agents: {', '.join(unknown)} "
+                f"(agents: {', '.join(AGENT_BY_ID)})"
+            )
+        names = {default_provider} | {choice.provider for choice in models.values()}
+        endpoints = {name: endpoint_from_env(name) for name in sorted(names) if name != "openai"}
+
         # Mock mode is the safe default for a first run. It becomes false
-        # automatically only when both endpoint and key are present, unless
-        # AGENT_MOCK explicitly overrides the choice.
-        mock_default = not (base_url and api_key)
+        # automatically only when the default provider has its endpoint and
+        # key, unless AGENT_MOCK explicitly overrides the choice.
+        if default_provider == "openai":
+            mock_default = not (base_url and api_key)
+        else:
+            mock_default = not endpoints[default_provider].configured
         mock = _env_bool("AGENT_MOCK", mock_default)
+        request_timeout = int(os.getenv("AGENT_REQUEST_TIMEOUT", "180"))
+        stream = _env_bool("AGENT_STREAM", True)
 
         return cls(
             host=os.getenv("AGENT_HOST", "127.0.0.1"),
@@ -140,9 +168,9 @@ class Settings:
             approval_timeout_seconds=int(os.getenv("AGENT_APPROVAL_TIMEOUT", "3600")),
             max_tool_steps=max(int(os.getenv("AGENT_MAX_TOOL_STEPS", "8")), 0),
             max_fix_attempts=max(int(os.getenv("AGENT_MAX_FIX_ATTEMPTS", "3")), 0),
-            request_timeout_seconds=int(os.getenv("AGENT_REQUEST_TIMEOUT", "180")),
+            request_timeout_seconds=request_timeout,
             max_run_tokens=max(int(os.getenv("AGENT_MAX_RUN_TOKENS", "0")), 0),
-            stream=_env_bool("AGENT_STREAM", True),
+            stream=stream,
             max_retries=max(int(os.getenv("AGENT_MAX_RETRIES", "3")), 0),
             retry_base_delay_seconds=_env_float("AGENT_RETRY_BASE_DELAY", 2.0),
             retry_max_delay_seconds=_env_float("AGENT_RETRY_MAX_DELAY", 60.0),
@@ -163,6 +191,10 @@ class Settings:
             command_timeout_seconds=max(int(os.getenv("AGENT_COMMAND_TIMEOUT", "120")), 1),
             record_path=_env_path("AGENT_RECORD"),
             replay_path=_env_path("AGENT_REPLAY"),
+            default_provider=default_provider,
+            models=models,
+            endpoints=endpoints,
+            anthropic=anthropic_config_from_env(stream=stream, timeout=request_timeout),
         )
 
     def command_policy(self) -> CommandPolicy:
@@ -178,11 +210,45 @@ class Settings:
             user=self.sandbox_user,
         )
 
+    def endpoint(self, name: str) -> Endpoint:
+        """The endpoint behind provider ``name``."""
+        if name in self.endpoints:
+            return self.endpoints[name]
+        if name == "openai":
+            return Endpoint("openai", "openai", self.base_url, self.api_key, self.model)
+        if name == "mock":
+            return Endpoint("mock", "mock", default_model="mock")
+        if name == "anthropic":
+            return Endpoint(
+                "anthropic", "anthropic", self.anthropic.base_url, self.anthropic.api_key,
+                self.anthropic.model, self.anthropic.auth_token,
+            )
+        raise ValueError(f"unknown provider {name!r}")
+
+    def default_model(self) -> str:
+        if self.default_provider == "openai":
+            return self.model
+        endpoint = self.endpoint(self.default_provider)
+        if endpoint.kind == "anthropic" and self.default_provider == "anthropic":
+            return endpoint.default_model or self.anthropic.model
+        return endpoint.default_model or self.model
+
+    def model_for(self, agent_id: str) -> ModelChoice:
+        """The provider and model ``agent_id`` uses (mock: always the mock)."""
+        from .routing import resolve
+
+        if self.mock:
+            return ModelChoice("mock", "mock")
+        return resolve(self, agent_id)
+
     @property
     def provider_mode(self) -> str:
         if self.replay_path:
             return "replay"
-        return "mock" if self.mock else "openai-compatible"
+        if self.mock:
+            return "mock"
+        kind = self.endpoint(self.default_provider).kind
+        return "anthropic" if kind == "anthropic" else "openai-compatible"
 
     def public_dict(self) -> dict:
         """Settings that are safe to expose through the local API."""
@@ -190,7 +256,10 @@ class Settings:
             "host": self.host,
             "port": self.port,
             "provider_mode": self.provider_mode,
-            "model": self.model,
+            "model": self.model if self.mock else self.default_model(),
+            "default_provider": self.default_provider,
+            "models": {agent: choice.label() for agent, choice in self.models.items()},
+            "providers": [self.endpoint(n).public_dict() for n in sorted({self.default_provider} | {c.provider for c in self.models.values()})],
             "base_url_configured": bool(self.base_url),
             "api_key_configured": bool(self.api_key),
             "workspace": str(self.workspace),

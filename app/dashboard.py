@@ -24,6 +24,7 @@ DASHBOARD_HTML = r'''<!doctype html>
     label { display:block; color:var(--muted); font-size:11px; margin:0 0 4px; }
     .event { border-bottom:1px solid #1d2731; padding:7px 0; white-space:pre-wrap; word-break:break-word; }
     .tokens { color:var(--purple); font-size:12px; margin-top:4px; }
+    .model { font-size:12px; margin-top:2px; }
     .tokens .est { color:var(--muted); font-style:italic; }
     .activity { color:var(--muted); font-size:12px; margin-top:4px; }
     .activity.stuck { color:var(--red); font-weight:bold; }
@@ -207,9 +208,16 @@ function fixLoopHtml(fix){
   const items = list.map(a => `<li>Lần ${a.attempt}: ${esc(a.failed_agent)} báo FAIL → ${esc(fix.fixer)} sửa lại<details><summary class="muted">Báo cáo lỗi</summary>${esc(a.report)}</details></li>`).join('');
   return `<div class="fixloop">${head}${items?`<ol>${items}</ol>`:''}</div>`;
 }
+let modelsCache = {};
+function byModelHtml(byModel){
+  const entries = Object.entries(byModel || {});
+  if (entries.length < 2) return '';
+  return `<div class="tokens">Theo model: ${entries.map(([m, u]) => `${esc(m)} ${u.estimated?'~':''}${fmt(u.total_tokens)}`).join(' · ')}</div>`;
+}
 function agentHtml(a, statuses, sub=false, usage={}, activity={}, stuckAfter=0, times={}, fix=null){
   const st = statuses[a.id] || 'idle';
-  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${verdictHtml(a.id, fix)}${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}${timingHtml(times[a.id])}</div>`;
+  const model = st !== 'skipped' && modelsCache[a.id] ? `<div class="muted model">${esc(modelsCache[a.id])}</div>` : '';
+  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${model}${verdictHtml(a.id, fix)}${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}${timingHtml(times[a.id])}</div>`;
 }
 function renderTree(tree, statuses, usage={}, activity={}, stuckAfter=0, times={}, fix=null){
   agentsCache = tree;
@@ -250,8 +258,9 @@ async function poll(){
   if (!currentRunId) return;
   const run = await api(`/api/runs/${currentRunId}`);
   const usage = run.token_usage || {agents:{}, total:null};
+  modelsCache = run.models || {};
   const times = run.timing || {agents:{}, total:null, slowest:[]};
-  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + tokensHtml(usage.total, true) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + tokensHtml(usage.total, true) + byModelHtml(usage.by_model) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
   // Redrawn only when it changes, so an opened failure report stays open.
   const fix = run.fix_loop;
   const fixKey = currentRunId + ':' + (fix ? `${(fix.attempts||[]).length}:${fix.failed}` : '');

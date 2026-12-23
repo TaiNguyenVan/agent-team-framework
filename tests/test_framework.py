@@ -3147,3 +3147,326 @@ class EvalTests(unittest.TestCase):
             self.assertIn("mock", json.loads(out.read_text(encoding="utf-8"))["labels"])
         finally:
             shutil.rmtree(out.parent, ignore_errors=True)
+
+
+def anthropic_sse(*events):
+    lines = []
+    for event in events:
+        lines.append(f"event: {event['type']}\n".encode("utf-8"))
+        lines.append(f"data: {json.dumps(event)}\n".encode("utf-8"))
+        lines.append(b"\n")
+    return lines
+
+
+class ModelRoutingTests(unittest.TestCase):
+    """AGENT_MODELS, AI_PROVIDER and per-agent providers (app/routing.py)."""
+
+    ENV_KEYS = (
+        "AGENT_MOCK", "AI_PROVIDER", "AGENT_MODELS", "AI_BASE_URL", "AI_API_KEY", "AI_MODEL",
+        "COMPANY_AI_BASE_URL", "COMPANY_AI_API_KEY", "COMPANY_AI_MODEL", "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL", "ANTHROPIC_EFFORT", "AGENT_PROVIDER_LOCAL_KIND",
+        "AGENT_PROVIDER_LOCAL_BASE_URL", "AGENT_PROVIDER_LOCAL_API_KEY",
+    )
+
+    def _env(self, **values):
+        clean = {k: "" for k in self.ENV_KEYS}
+        clean.update(values)
+        patcher = mock.patch.dict(os.environ, clean)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in self.ENV_KEYS:
+            if not clean.get(key):
+                os.environ.pop(key, None)
+
+    def test_parse_models(self):
+        from app.routing import ModelChoice, parse_models
+        models = parse_models(" po=small , developer=anthropic:claude-opus-5-6,*=local:qwen ", "openai")
+        self.assertEqual(models["po"], ModelChoice("openai", "small"))
+        self.assertEqual(models["developer"], ModelChoice("anthropic", "claude-opus-5-6"))
+        self.assertEqual(models["*"], ModelChoice("local", "qwen"))
+        for bad in ("po", "po=", "po=a,po=b", "po=Bad Name:x"):
+            with self.assertRaises(ValueError, msg=bad):
+                parse_models(bad, "openai")
+
+    def test_unknown_agent_is_refused(self):
+        self._env(AGENT_MODELS="nobody=x")
+        with self.assertRaises(ValueError):
+            Settings.from_env()
+
+    def test_anthropic_as_default_provider(self):
+        self._env(AI_PROVIDER="anthropic", ANTHROPIC_API_KEY="sk-test")
+        settings = Settings.from_env()
+        self.assertFalse(settings.mock)
+        self.assertEqual(settings.provider_mode, "anthropic")
+        self.assertEqual(settings.default_model(), "claude-opus-5-6")
+        public = json.dumps(settings.public_dict())
+        self.assertNotIn("sk-test", public)
+        from app.anthropic_provider import AnthropicProvider
+        from app.provider import build_provider
+        self.assertIsInstance(build_provider(settings), AnthropicProvider)
+
+    def test_roles_get_their_own_provider_and_model(self):
+        from app.anthropic_provider import AnthropicProvider
+        from app.provider import OpenAICompatibleProvider
+        self._env(
+            AI_BASE_URL="http://127.0.0.1:1/v1", AI_API_KEY="k", AI_MODEL="big",
+            AGENT_MODELS="po=small,developer=anthropic:claude-sonnet-5-6,qa=local:qwen",
+            ANTHROPIC_API_KEY="sk-a", AGENT_PROVIDER_LOCAL_BASE_URL="http://127.0.0.1:2/v1",
+            AGENT_PROVIDER_LOCAL_API_KEY="k2",
+        )
+        settings = Settings.from_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            from dataclasses import replace
+            settings = replace(settings, database=Path(tmp) / "db.sqlite", workspace=Path(tmp))
+            manager = WorkflowManager(settings)
+            self.assertIsInstance(manager.provider, OpenAICompatibleProvider)
+            self.assertEqual(manager.provider.settings.model, "big")
+            po, choice = manager.role_providers["po"]
+            self.assertEqual((po.settings.model, choice.label()), ("small", "openai:small"))
+            dev, _ = manager.role_providers["developer"]
+            self.assertIsInstance(dev, AnthropicProvider)
+            self.assertEqual(dev.model, "claude-sonnet-5-6")
+            qa, _ = manager.role_providers["qa"]
+            self.assertEqual(qa.settings.base_url, "http://127.0.0.1:2/v1")
+            self.assertNotIn("architect", manager.role_providers)
+            self.assertEqual(manager.model_label("architect"), "openai:big")
+
+    def test_unconfigured_role_provider_fails_at_start(self):
+        self._env(AI_BASE_URL="http://127.0.0.1:1/v1", AI_API_KEY="k", AGENT_MODELS="po=anthropic:claude-opus-5-6")
+        settings = Settings.from_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            from dataclasses import replace
+            with self.assertRaises(ValueError):
+                WorkflowManager(replace(settings, database=Path(tmp) / "db.sqlite"))
+
+    def test_run_uses_each_agents_provider(self):
+        from app.provider import ChatResult, MockProvider
+        from app.routing import ModelChoice
+
+        class Cheap(MockProvider):
+            calls = []
+
+            def chat(self, messages, tools=None, on_activity=None):
+                Cheap.calls.append(agent_of(messages))
+                result = super().chat(messages, tools, on_activity)
+                return ChatResult(content=result.content, tool_calls=result.tool_calls,
+                                  usage={"input_tokens": 10, "output_tokens": 5, "estimated": False})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = WorkflowManager(Settings(mock=True, workspace=root / "ws", database=root / "db.sqlite", snapshots=False))
+            (root / "ws").mkdir()
+            cheap = Cheap()
+            manager.role_providers = {
+                "investigator": (cheap, ModelChoice("openai", "small")),
+                "analyzer": (cheap, ModelChoice("openai", "small")),
+            }
+            run = manager.create_run("Fix the bug", "bugfix")
+            detail = wait_for_run(manager, run["id"])
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(Cheap.calls, ["investigator", "analyzer"])
+        self.assertEqual(detail["models"]["investigator"], "openai:small")
+        self.assertEqual(detail["models"]["developer"], "mock")
+        by_model = detail["token_usage"]["by_model"]
+        self.assertEqual(by_model["openai:small"]["total_tokens"], 30)
+        self.assertFalse(by_model["openai:small"]["estimated"])
+        self.assertTrue(by_model["mock"]["estimated"])
+        started = [e for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+        self.assertEqual(started[0]["data"]["model"], "openai:small")
+
+    def test_openai_provider_does_not_send_other_providers_fields(self):
+        from app.provider import OpenAICompatibleProvider
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["payload"] = json.loads(request.data)
+            body = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+            return FakeHTTPResponse(body)
+
+        provider = OpenAICompatibleProvider(Settings(mock=False, base_url="http://x/v1", api_key="k", stream=False))
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            provider.chat([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "x", "tool_calls": None, "anthropic_content": [{"type": "text"}]},
+            ])
+        self.assertEqual(captured["payload"]["messages"][1], {"role": "assistant", "content": "x", "tool_calls": None})
+
+
+class AnthropicProviderTests(unittest.TestCase):
+    def _provider(self, **config):
+        from app.anthropic_provider import AnthropicConfig, AnthropicProvider
+        defaults = {"api_key": "sk-test", "base_url": "http://127.0.0.1:1", "stream": False}
+        defaults.update(config)
+        model = defaults.pop("model", "claude-opus-5-6")
+        return AnthropicProvider(AnthropicConfig(**defaults), model=model)
+
+    def test_messages_are_translated(self):
+        from app.anthropic_provider import to_anthropic, to_anthropic_tools
+        system, messages = to_anthropic([
+            {"role": "system", "content": "You are QA."},
+            {"role": "user", "content": "Task"},
+            {"role": "assistant", "content": "Reading", "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"a\"}"}},
+                {"id": "t2", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "t1", "content": "A"},
+            {"role": "tool", "tool_call_id": "t2", "content": ""},
+            {"role": "user", "content": "No more tools."},
+            {"role": "assistant", "content": "ignored", "anthropic_content": [
+                {"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": "Done"},
+            ]},
+        ])
+        self.assertEqual(system, "You are QA.")
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
+        self.assertEqual(messages[1]["content"][1], {"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "a"}})
+        self.assertEqual([b["type"] for b in messages[2]["content"]], ["tool_result", "tool_result", "text"])
+        self.assertEqual(messages[2]["content"][1]["content"], "(no output)")
+        self.assertEqual(messages[3]["content"][0]["signature"], "sig")
+        tools = to_anthropic_tools([{"type": "function", "function": {"name": "x", "description": "d", "parameters": {"type": "object"}}}])
+        self.assertEqual(tools, [{"name": "x", "description": "d", "input_schema": {"type": "object"}}])
+
+    def test_request_and_tool_use_answer(self):
+        captured = {}
+        answer = {
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "abc"},
+                {"type": "text", "text": "I will read it."},
+                {"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.py"}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 90, "output_tokens": 7},
+        }
+
+        def fake_urlopen(request, timeout):
+            captured["url"] = request.full_url
+            captured["headers"] = {k.lower(): v for k, v in request.header_items()}
+            captured["payload"] = json.loads(request.data)
+            return FakeHTTPResponse(json.dumps(answer).encode())
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result = self._provider().chat(
+                [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}],
+                tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}],
+            )
+        self.assertEqual(captured["url"], "http://127.0.0.1:1/v1/messages")
+        self.assertEqual(captured["headers"]["x-api-key"], "sk-test")
+        self.assertEqual(captured["headers"]["anthropic-version"], "2026-10-21")
+        self.assertEqual(captured["headers"]["anthropic-beta"], "server-side-fallback-2026-07-01")
+        payload = captured["payload"]
+        self.assertEqual(payload["system"], "S")
+        self.assertEqual(payload["max_tokens"], 16000)
+        self.assertEqual(payload["output_config"], {"effort": "medium"})
+        self.assertEqual(payload["fallbacks"], "default")
+        self.assertNotIn("temperature", payload)
+        self.assertEqual(result.content, "I will read it.")
+        self.assertEqual(result.tool_calls[0]["function"]["name"], "read_file")
+        self.assertEqual(json.loads(result.tool_calls[0]["function"]["arguments"]), {"path": "a.py"})
+        self.assertEqual(result.usage, {"input_tokens": 100, "output_tokens": 7, "estimated": False})
+        self.assertEqual(result.extra["anthropic_content"], answer["content"])
+
+    def test_no_fallbacks_for_other_models_or_when_off(self):
+        for provider in (self._provider(model="claude-haiku-5-5"), self._provider(fallbacks=False)):
+            payload = provider.build_payload([{"role": "user", "content": "x"}], None, stream=False)
+            self.assertNotIn("fallbacks", payload)
+            self.assertNotIn("anthropic-beta", provider._headers(False))
+
+    def test_stream_with_thinking_text_and_tool_use(self):
+        lines = [b"event: ping\n", b"data: {\"type\": \"ping\"}\n", b"\n"] + anthropic_sse(
+            {"type": "message_start", "message": {"usage": {"input_tokens": 20, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hmm"}},
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIG"}},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Hel"}},
+            {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "lo"}},
+            {"type": "content_block_stop", "index": 1},
+            {"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_9", "name": "write_file", "input": {}}},
+            {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"a"}},
+            {"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": ".txt\"}"}},
+            {"type": "content_block_stop", "index": 2},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 30}},
+            {"type": "message_stop"},
+        )
+        activity = []
+        captured = {}
+
+        def fake_urlopen(request, timeout):
+            captured["payload"] = json.loads(request.data)
+            return FakeHTTPResponse(content_type="text/event-stream", lines=lines)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result = self._provider(stream=True).chat(
+                [{"role": "user", "content": "x"}], on_activity=lambda c, s: activity.append(c)
+            )
+        self.assertTrue(captured["payload"]["stream"])
+        self.assertEqual(captured["payload"]["max_tokens"], 64000)
+        self.assertEqual(result.content, "Hello")
+        self.assertEqual(json.loads(result.tool_calls[0]["function"]["arguments"]), {"path": "a.txt"})
+        blocks = result.extra["anthropic_content"]
+        self.assertEqual(blocks[0], {"type": "thinking", "thinking": "hmm", "signature": "SIG"})
+        self.assertEqual(blocks[2]["input"], {"path": "a.txt"})
+        self.assertEqual(result.usage, {"input_tokens": 20, "output_tokens": 30, "estimated": False})
+        self.assertGreater(sum(activity), 0)
+
+    def test_cut_off_answer_runs_no_tools_and_refusal_fails(self):
+        from app.anthropic_provider import from_anthropic
+        from app.provider import ProviderError
+        blocks = [{"type": "tool_use", "id": "t", "name": "x", "input": {}}]
+        self.assertIsNone(from_anthropic(blocks, "max_tokens", None, None).tool_calls)
+        with self.assertRaises(ProviderError) as ctx:
+            from_anthropic([], "refusal", None, None)
+        self.assertFalse(ctx.exception.retryable)
+
+    def test_errors_are_retryable_when_temporary(self):
+        from app.provider import ProviderError
+        with mock.patch("urllib.request.urlopen", side_effect=http_error(529, {"retry-after": "3"})):
+            with self.assertRaises(ProviderError) as ctx:
+                self._provider().chat([{"role": "user", "content": "x"}])
+        self.assertTrue(ctx.exception.retryable)
+        self.assertEqual(ctx.exception.retry_after, 3.0)
+        with mock.patch("urllib.request.urlopen", side_effect=http_error(400)):
+            with self.assertRaises(ProviderError) as ctx:
+                self._provider(stream=True).chat([{"role": "user", "content": "x"}])
+        self.assertFalse(ctx.exception.retryable)
+        lines = anthropic_sse({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+        with mock.patch("urllib.request.urlopen", return_value=FakeHTTPResponse(content_type="text/event-stream", lines=lines)):
+            with self.assertRaises(ProviderError) as ctx:
+                self._provider(stream=True).chat([{"role": "user", "content": "x"}])
+        self.assertTrue(ctx.exception.retryable)
+
+    def test_thinking_blocks_go_back_with_tool_results(self):
+        """In a run, Claude's blocks from the first answer are sent unchanged
+        with the tool result, and they are journaled for a resume."""
+        payloads = []
+        first = {
+            "content": [
+                {"type": "thinking", "thinking": "", "signature": "SIG1"},
+                {"type": "tool_use", "id": "toolu_1", "name": "list_files", "input": {}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        }
+        second = {"content": [{"type": "text", "text": "Analysis done"}], "stop_reason": "end_turn",
+                  "usage": {"input_tokens": 5, "output_tokens": 5}}
+
+        def fake_urlopen(request, timeout):
+            payload = json.loads(request.data)
+            payloads.append(payload)
+            return FakeHTTPResponse(json.dumps(first if len(payloads) == 1 else second).encode())
+
+        from app.routing import ModelChoice
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ws").mkdir()
+            manager = WorkflowManager(Settings(mock=True, workspace=root / "ws", database=root / "db.sqlite", snapshots=False))
+            manager.role_providers = {"analyzer": (self._provider(), ModelChoice("anthropic", "claude-opus-5-6"))}
+            with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                run = manager.create_run("Fix it", "bugfix")
+                detail = wait_for_run(manager, run["id"])
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(len(payloads), 2)
+        assistant = payloads[1]["messages"][1]
+        self.assertEqual(assistant, {"role": "assistant", "content": first["content"]})
+        self.assertEqual(payloads[1]["messages"][2]["content"][0]["tool_use_id"], "toolu_1")
+        self.assertEqual(detail["models"]["analyzer"], "anthropic:claude-opus-5-6")

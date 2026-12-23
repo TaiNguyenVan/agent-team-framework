@@ -101,8 +101,10 @@ def chat(self, messages, tools=None, on_activity=None) -> ChatResult:
 - `content`: text model trả về
 - `tool_calls`: danh sách tool call theo dạng OpenAI, hoặc `None`
 - `raw`: response gốc nếu cần debug
+- `usage`: token endpoint báo, hoặc `None` để workflow ước tính
+- `extra`: trường riêng của provider cần giữ trên message assistant và gửi lại ở lần gọi sau trong cùng bước (ví dụ khối thinking của Claude). Workflow ghi nó vào nhật ký bước để Resume gửi lại đúng lịch sử. Provider khác phải bỏ qua các trường lạ trên message, như `OpenAICompatibleProvider` làm bằng `_openai_message`.
 
-Khi thêm Claude provider, hãy dịch tool call của Anthropic sang cùng cấu trúc nội bộ để `workflow.py` không phải đổi.
+Dịch format riêng của API ngay trong provider (xem `app/anthropic_provider.py`) để `workflow.py` không phải đổi. Cho người dùng chọn provider mới trong `AGENT_MODELS` bằng cách thêm một `kind` trong `app/routing.py` (`build`).
 
 ## 6. Thêm tool mới
 

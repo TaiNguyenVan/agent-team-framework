@@ -7,9 +7,10 @@ import socket
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
-from .config import Settings
+if TYPE_CHECKING:  # pragma: no cover
+    from .config import Settings
 from .retry import is_retryable_status, parse_retry_after
 from .usage import usage_from_response
 
@@ -23,6 +24,10 @@ class ChatResult:
     # estimated=False. None when the endpoint reports none; the workflow then
     # estimates it.
     usage: dict[str, Any] | None = None
+    # Provider-specific fields to keep on the assistant message and send back
+    # with the next call of the same step, e.g. Claude's thinking blocks
+    # (app/anthropic_provider.py). The workflow journals them for a resume.
+    extra: dict[str, Any] | None = None
 
 
 class ProviderError(RuntimeError):
@@ -164,7 +169,7 @@ class OpenAICompatibleProvider:
     and streaming stays off for this provider.
     """
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: "Settings"):
         self.settings = settings
         self._stream = settings.stream
 
@@ -201,7 +206,7 @@ class OpenAICompatibleProvider:
     ) -> ChatResult:
         payload: dict[str, Any] = {
             "model": self.settings.model,
-            "messages": messages,
+            "messages": [_openai_message(m) for m in messages],
             "temperature": 0.2,
             "stream": stream,
         }
@@ -264,6 +269,15 @@ class OpenAICompatibleProvider:
             raw=raw,
             usage=usage_from_response(raw),
         )
+
+
+# Keys of an OpenAI chat message; anything else on a message (another
+# provider's extra fields) is not sent.
+_OPENAI_MESSAGE_KEYS = frozenset({"role", "content", "name", "tool_calls", "tool_call_id"})
+
+
+def _openai_message(message: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in message.items() if k in _OPENAI_MESSAGE_KEYS}
 
 
 def _sse_events(lines):
@@ -364,13 +378,8 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
     )
 
 
-def build_provider(settings: Settings):
-    from .replay import RecordingProvider, ReplayProvider
+def build_provider(settings: "Settings"):
+    """The default provider (see app/routing.py for per-agent providers)."""
+    from .routing import build_default
 
-    if settings.replay_path:
-        return ReplayProvider(settings.replay_path)
-    provider = MockProvider() if settings.mock else OpenAICompatibleProvider(settings)
-    if settings.record_path:
-        label = "mock" if settings.mock else settings.model
-        provider = RecordingProvider(provider, settings.record_path, label=label)
-    return provider
+    return build_default(settings)
