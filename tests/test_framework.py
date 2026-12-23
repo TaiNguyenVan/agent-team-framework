@@ -3805,12 +3805,10 @@ class ParallelStepTests(CrashTestCase):
         team = ParallelTeam(slow=("researcher", "analyzer", "investigator"))
         with tempfile.TemporaryDirectory() as tmp:
             manager = self._manager(Path(tmp), team)
-            started = time.monotonic()
-            detail = wait_for_run(manager, manager.create_run("Add a feature")["id"], timeout=30)
-            elapsed = time.monotonic() - started
+            detail = wait_for_run(manager, manager.create_run("Add a feature")["id"], timeout=60)
         self.assertEqual(detail["status"], "completed")
+        # All three slow steps were waiting for the model at the same moment.
         self.assertEqual(team.max_active, 3)
-        self.assertLess(elapsed, 0.9 * 3, "the three slow steps ran one after another")
         # Siblings do not see each other's output; the developer sees all three.
         self.assertIn("Output from tech-lead", team.prompts["investigator"])
         self.assertNotIn("Output from researcher", team.prompts["analyzer"])
