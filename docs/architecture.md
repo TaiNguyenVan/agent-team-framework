@@ -107,6 +107,8 @@ Mỗi run chọn một **workflow** (người dùng chọn trên dashboard hoặ
 | `feature` | Cả 13 agent, thứ tự bên dưới | Như v0.1 |
 | `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Tìm root cause, sửa, thêm regression test |
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Chỉ đọc, cần `target` git (vd. `main...dev`) |
+| `analysis` | Analyzer → Researcher → Investigator → Architect → Tech Lead | Chỉ đọc, báo cáo nguyên nhân gốc và ý tưởng sửa, không sửa |
+| `brainstorming` | PO → [Researcher, Analyzer, Investigator] → Architect → Tech Lead | Chỉ đọc, báo cáo ý tưởng, công nghệ, kiến trúc, side effect, kế hoạch |
 
 ### Code review nhìn cả hệ thống, không chỉ diff
 
@@ -118,7 +120,14 @@ Review chỉ đọc diff thì bỏ sót các lỗi nằm ngoài diff: caller b�
 4. **Tech Lead** — đánh giá ở mức code: đúng/sai, edge case, xử lý lỗi, test còn thiếu, có file:line.
 5. **QA** — gộp, bỏ trùng và bỏ nhận định không có bằng chứng, xếp theo mức độ, kết luận APPROVE / REQUEST CHANGES / COMMENT.
 
-Workflow `read_only` bỏ mọi tool cần approval khỏi tất cả các bước; ngoài ra vòng lặp tool chỉ chạy tool đã cấp cho bước hiện tại, dù model yêu cầu tool khác.
+Workflow `read_only` bỏ mọi tool cần approval khỏi tất cả các bước; ngoài ra vòng lặp tool chỉ chạy tool đã cấp cho bước hiện tại, dù model yêu cầu tool khác. Lớp thứ hai: `ToolExecutor(read_only=True)` từ chối mọi tool cần approval (kể cả tool MCP) trước khi hỏi người dùng, nên kể cả khi một bước lỡ được cấp nhầm thì cũng không có gì thay đổi.
+
+### Analysis và brainstorming: chỉ báo cáo
+
+Hai workflow này giúp suy nghĩ chứ không làm: không có Developer và các bước test, `read_only=True`, không có `fix_loop`, không cần `target`. Mỗi bước được nhắc rằng không được sửa gì (`NO_CHANGES` trong `app/workflows.py`), nhưng quyền thật nằm ở tool grant chứ không ở prompt. Bước cuối (Tech Lead) gộp các bước trước thành báo cáo theo một bộ heading cố định; output đó là `result` của run, xem được trên dashboard và tải qua `GET /api/runs/{id}/report` (`app/reports.py` thêm phần đầu: workflow, task, run).
+
+- `analysis`: Analyzer khoanh vùng (triệu chứng, code liên quan) → Researcher gom bằng chứng (lịch sử git, test, doc) → Investigator đưa giả thuyết nguyên nhân gốc kèm độ tin cậy và cách xác nhận → Architect đề xuất 1-3 cách sửa cho mỗi nguyên nhân kèm side effect → Tech Lead viết báo cáo.
+- `brainstorming`: PO đóng khung ý tưởng và đưa các phương án feature → Researcher (công nghệ), Analyzer (ảnh hưởng tới code hiện có), Investigator (rủi ro, side effect) chạy cùng lúc → Architect đưa 2-3 phương án kiến trúc → Tech Lead viết báo cáo và kế hoạch theo giai đoạn.
 
 ### Workflow `feature`
 
@@ -149,7 +158,7 @@ Các bước liền nhau cùng `group` trong `WorkflowStep` là một nhóm song
 
 ### Khóa workspace
 
-Run có ghi file giữ một khóa trên workspace (`app/locks.py`): khóa file của hệ điều hành trong thư mục temp, tên theo hash đường dẫn thật của workspace. Run thứ hai trên cùng workspace, kể cả của server khác trên cùng máy, ở trạng thái `queued` với event `WORKSPACE_LOCK_WAIT` tới khi run đầu xong, và Cancel được trong lúc chờ. Khóa tự mất khi tiến trình giữ nó chết, nên không bao giờ kẹt. Run chỉ đọc (`code-review`) không cần khóa. `AGENT_WORKSPACE_LOCK=0` để tắt.
+Run có ghi file giữ một khóa trên workspace (`app/locks.py`): khóa file của hệ điều hành trong thư mục temp, tên theo hash đường dẫn thật của workspace. Run thứ hai trên cùng workspace, kể cả của server khác trên cùng máy, ở trạng thái `queued` với event `WORKSPACE_LOCK_WAIT` tới khi run đầu xong, và Cancel được trong lúc chờ. Khóa tự mất khi tiến trình giữ nó chết, nên không bao giờ kẹt. Run chỉ đọc (`code-review`, `analysis`, `brainstorming`) không cần khóa. `AGENT_WORKSPACE_LOCK=0` để tắt.
 
 ### Vòng sửa lỗi
 

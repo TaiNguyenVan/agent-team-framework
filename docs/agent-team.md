@@ -126,7 +126,7 @@ Prompt hiện tại yêu cầu Markdown rõ ràng, nhưng chưa ép schema cứn
 | Unit/Integration/System Test | Có | Không | Có, cần approval |
 | Tester, QA | Có | Không | Không |
 
-Trong workflow `code-review`, mọi agent tham gia đều được cấp thêm tool git chỉ đọc (`git_diff`, `git_log`, `git_show`) và không có tool ghi file/chạy lệnh. Tool git chỉ chạy khi workspace chính là thư mục gốc của một git repository.
+Trong workflow `code-review` và `analysis`, mọi agent tham gia đều được cấp tool đọc code và tool git chỉ đọc (`git_diff`, `git_log`, `git_show`); trong `brainstorming` là tool đọc code, `git_log` và `git_show`. Không workflow nào trong ba workflow này có tool ghi file/chạy lệnh. Tool git chỉ chạy khi workspace chính là thư mục gốc của một git repository.
 
 Nguyên tắc: cấp quyền tối thiểu cho từng vai trò. Agent lập kế hoạch không cần quyền sửa code; agent kiểm chứng không nên tự sửa sản phẩm rồi tự đánh giá.
 
@@ -137,6 +137,8 @@ Không phải yêu cầu nào cũng cần cả team. Người dùng chọn workf
 - `feature` — tính năng mới: cả 13 agent (ví dụ bên dưới).
 - `bugfix` — sửa lỗi: Investigator → Analyzer → Developer → Unit Test → QA.
 - `code-review` — review một thay đổi git: Analyzer → Researcher → Architect → Tech Lead → QA, chỉ đọc. Xem `architecture.md` mục 5 về cách review đi từ diff ra các tính năng liên quan.
+- `analysis` — phân tích một lỗi hay hành vi lạ mà không sửa: Analyzer → Researcher → Investigator → Architect → Tech Lead, chỉ đọc. Kết quả là báo cáo gồm bằng chứng, giả thuyết nguyên nhân gốc và ý tưởng sửa.
+- `brainstorming` — hỗ trợ lên kế hoạch cho một ý tưởng: PO → (Researcher, Analyzer, Investigator cùng lúc) → Architect → Tech Lead, chỉ đọc. Kết quả là báo cáo gồm ý tưởng feature, công nghệ, kiến trúc, side effect, rủi ro và kế hoạch.
 
 Ví dụ workflow `feature` với yêu cầu: “Thêm health check cho API.”
 

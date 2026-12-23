@@ -17,7 +17,7 @@ Mục tiêu của version này là một hệ **chạy được ngay**, dễ đ�
   - Developer + Researcher / Analyzer / Investigator
   - Tester + Unit Test / Integration Test / System Test
   - QA
-- Ba workflow có sẵn: `feature`, `bugfix` và `code-review` (chỉ đọc, review một thay đổi git như `main...dev`)
+- Năm workflow có sẵn: `feature`, `bugfix`, `code-review` (chỉ đọc, review một thay đổi git như `main...dev`), `analysis` (chỉ đọc, phân tích nguyên nhân gốc và đề xuất cách sửa) và `brainstorming` (chỉ đọc, lên kế hoạch: ý tưởng feature, công nghệ, kiến trúc, side effect)
 - Dashboard tối thiểu để giao việc, xem trạng thái agent, xem event/output và phê duyệt tool
 - HTTP API local, có SSE cho event và tài liệu OpenAPI
 - Mock mode để chạy thử toàn bộ workflow mà không gọi AI thật
@@ -219,10 +219,14 @@ Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 | `feature` (mặc định) | Toàn bộ team, từ PO tới QA; Researcher, Analyzer, Investigator chạy cùng lúc, ba bước test cũng vậy | Đánh giá go/no-go của QA |
 | `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Nguyên nhân gốc, bản sửa, test hồi quy |
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Danh sách vấn đề theo mức độ và kết luận review |
+| `analysis` | Analyzer → Researcher → Investigator → Architect → Tech Lead | Báo cáo phân tích: bằng chứng, các giả thuyết nguyên nhân gốc xếp theo khả năng, ý tưởng sửa; không sửa gì |
+| `brainstorming` | PO → (Researcher, Analyzer, Investigator cùng lúc) → Architect → Tech Lead | Báo cáo lên kế hoạch: ý tưởng feature, lựa chọn công nghệ và kiến trúc, side effect và rủi ro, kế hoạch theo giai đoạn |
 
 Hai run có ghi file không chạy cùng lúc trên một workspace: run sau chờ (`queued`) tới khi run trước xong. `AGENT_PARALLEL=0` tắt chạy song song.
 
-Workflow `code-review` chỉ đọc và cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
+Workflow `code-review`, `analysis` và `brainstorming` chỉ đọc: các bước không được cấp tool ghi file hay chạy lệnh, và nếu model vẫn gọi thì lời gọi bị từ chối mà không hỏi bạn. Kết quả là một báo cáo Markdown, hiện trên dashboard và tải được qua `GET /api/runs/{id}/report`.
+
+Workflow `code-review` cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
 
 ## Chạy test
 
@@ -289,7 +293,7 @@ agent-team-framework/
 ├── app/                    # Code; cài bằng pip thành package agent_team
 │   ├── cli.py              # Lệnh agent-team (serve, eval)
 │   ├── agents.py           # Định nghĩa team và quan hệ primary/subagent
-│   ├── workflows.py        # Workflow: feature, bugfix, code-review
+│   ├── workflows.py        # Workflow: feature, bugfix, code-review, analysis, brainstorming
 │   ├── workflow.py         # Điều phối agent, vòng gọi tool, approval
 │   ├── config.py           # Đọc cấu hình từ biến môi trường
 │   ├── provider.py         # Mock provider + provider tương thích OpenAI

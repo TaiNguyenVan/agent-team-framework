@@ -204,7 +204,9 @@ class ServerTests(unittest.TestCase):
 
 class WorkflowRegistryTests(unittest.TestCase):
     def test_workflows_are_consistent(self):
-        self.assertEqual(set(WORKFLOWS), {"feature", "bugfix", "code-review"})
+        self.assertEqual(
+            set(WORKFLOWS), {"feature", "bugfix", "code-review", "analysis", "brainstorming"}
+        )
         for workflow in WORKFLOWS.values():
             self.assertIn(workflow.result_agent, workflow.agent_ids, workflow.id)
             for step in workflow.steps:
@@ -4104,3 +4106,200 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(os.environ["AGENT_WORKSPACE"], tmp)
             self.assertEqual(os.environ["AGENT_MOCK"], "1")
         serve.assert_called_once()
+
+
+class WriteEverywhereTeam:
+    """Every agent asks for write_file and run_command once, then answers.
+
+    Stands for a model that ignores "do not fix": the read-only workflows
+    must refuse both calls without asking the user."""
+
+    def __init__(self):
+        self.seen_tools = {}
+
+    def chat(self, messages, tools=None, on_activity=None):
+        from app.provider import ChatResult
+        agent = agent_of(messages)
+        self.seen_tools[agent] = sorted(t["function"]["name"] for t in tools or [])
+        if any(m.get("role") == "tool" for m in messages):
+            return ChatResult(content=f"## {agent} report\n\n- Nothing was changed.")
+        return ChatResult(content="", tool_calls=[
+            tool_call(f"{agent}-w", "write_file", {"path": "fixed.py", "content": "x = 1\n"}),
+            tool_call(f"{agent}-c", "run_command", {"command": "git status"}),
+        ])
+
+
+class AnalysisBrainstormingTests(CrashTestCase):
+    """The read-only analysis and brainstorming workflows."""
+
+    def test_both_are_read_only_reports_without_build_agents(self):
+        from app.workflows import NO_CHANGES
+        for workflow_id in ("analysis", "brainstorming"):
+            workflow = WORKFLOWS[workflow_id]
+            self.assertTrue(workflow.read_only, workflow_id)
+            self.assertFalse(workflow.requires_target, workflow_id)
+            self.assertIsNone(workflow.fix_loop, workflow_id)
+            self.assertEqual(workflow.result_agent, workflow.steps[-1].agent_id)
+            self.assertEqual(len(set(workflow.agent_ids)), len(workflow.steps), workflow_id)
+            for agent_id in ("developer", "unit-test", "integration-test", "system-test"):
+                self.assertNotIn(agent_id, workflow.agent_ids, workflow_id)
+            for step in workflow.steps:
+                tools = effective_tools(workflow, step, AGENT_BY_ID[step.agent_id])
+                self.assertFalse(set(tools) & APPROVAL_REQUIRED, step.agent_id)
+                self.assertIn("read_file", tools, step.agent_id)
+                self.assertIn(NO_CHANGES, step.instructions, step.agent_id)
+        report = WORKFLOWS["analysis"].steps[-1].instructions
+        for heading in ("Root-cause hypotheses", "Fix ideas", "Open questions"):
+            self.assertIn(heading, report)
+        plan = WORKFLOWS["brainstorming"].steps[-1].instructions
+        for heading in ("Feature ideas", "Technology options", "Architecture", "Side effects", "Plan"):
+            self.assertIn(heading, plan)
+        self.assertEqual(
+            WORKFLOWS["brainstorming"].public_dict()["parallel_groups"],
+            [["researcher", "analyzer", "investigator"]],
+        )
+
+    def test_mock_analysis_runs_its_agents_and_returns_the_report(self):
+        from app.reports import run_report
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = WorkflowManager(self._settings(root, snapshots=False))
+            run = manager.create_run("Why does average() crash on an empty list?", workflow="analysis")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["approvals"], [])
+            started = [e["agent_id"] for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+            self.assertEqual(started, ["analyzer", "researcher", "investigator", "architect", "tech-lead"])
+            self.assertEqual(detail["agent_status"]["developer"], "skipped")
+            self.assertIn("tech-lead output", detail["result"])
+            report = run_report(manager.store.get_run(run["id"]))
+            self.assertTrue(report.startswith("# Analysis report\n"))
+            self.assertIn("read-only", report)
+            self.assertIn("Why does average() crash", report)
+            self.assertIn("tech-lead output", report)
+
+    def test_mock_brainstorming_explores_in_parallel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = WorkflowManager(self._settings(root, snapshots=False))
+            run = manager.create_run("Plan an export to CSV feature", workflow="brainstorming")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["approvals"], [])
+            started = [e["agent_id"] for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+            self.assertEqual(started[0], "po")
+            self.assertEqual(set(started[1:4]), {"researcher", "analyzer", "investigator"})
+            self.assertEqual(started[4:], ["architect", "tech-lead"])
+            self.assertIn("tech-lead output", detail["result"])
+            # A read-only run never waits for the workspace lock.
+            self.assertNotIn("WORKSPACE_LOCK_WAIT", [e["type"] for e in detail["events"]])
+
+    def test_a_model_that_tries_to_fix_changes_nothing(self):
+        for workflow_id in ("analysis", "brainstorming"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manager = WorkflowManager(self._settings(root, snapshots=False))
+                manager.provider = WriteEverywhereTeam()
+                run = manager.create_run("Fix the crash", workflow=workflow_id)
+                detail = wait_for_run(manager, run["id"], approve=True)
+                self.assertEqual(detail["status"], "completed", detail.get("error"))
+                self.assertEqual(detail["approvals"], [], workflow_id)
+                self.assertFalse((root / "workspace" / "fixed.py").exists(), workflow_id)
+                for agent_id, tools in manager.provider.seen_tools.items():
+                    self.assertNotIn("write_file", tools, agent_id)
+                    self.assertNotIn("run_command", tools, agent_id)
+                errors = [e for e in detail["events"] if e["type"] == "TOOL_CALL_ERROR"]
+                self.assertEqual(len(errors), 2 * len(WORKFLOWS[workflow_id].steps), workflow_id)
+                self.assertIn("not available", errors[0]["data"]["output"])
+                self.assertIn("Nothing was changed", detail["result"])
+
+    def test_read_only_executor_refuses_side_effects_before_asking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            (workspace / "a.txt").write_text("hello", encoding="utf-8")
+            asked = []
+            executor = ToolExecutor(
+                workspace, approval_callback=lambda *a: asked.append(a) or True, read_only=True
+            )
+            with self.assertRaises(ToolError) as caught:
+                executor.execute("analyzer", "write_file", {"path": "b.txt", "content": "x"})
+            self.assertIn("read-only", str(caught.exception))
+            with self.assertRaises(ToolError):
+                executor.execute("analyzer", "run_command", {"command": "git status"})
+            self.assertEqual(asked, [])
+            self.assertFalse((workspace / "b.txt").exists())
+            self.assertEqual(executor.execute("analyzer", "read_file", {"path": "a.txt"}), "hello")
+            # Without read_only the same executor asks as before.
+            normal = ToolExecutor(workspace, approval_callback=lambda *a: asked.append(a) or False)
+            normal.execute("analyzer", "write_file", {"path": "b.txt", "content": "x"})
+            self.assertEqual(len(asked), 1)
+
+    def test_read_only_executor_refuses_mcp_tools_that_need_approval(self):
+        from app.mcp import McpTool
+
+        class FakeMcp:
+            calls = []
+
+            def call(self, tool, arguments):
+                self.calls.append(tool.name)
+                return "ok"
+
+        writer = McpTool(name="mcp__fake__write_note", server="fake", tool="write_note",
+                         description="", input_schema={}, needs_approval=True)
+        reader = McpTool(name="mcp__fake__echo", server="fake", tool="echo",
+                         description="", input_schema={}, needs_approval=False)
+        mcp = FakeMcp()
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(
+                Path(tmp), approval_callback=lambda *a: True, mcp=mcp,
+                mcp_tools={writer.name: writer, reader.name: reader}, read_only=True,
+            )
+            with self.assertRaises(ToolError):
+                executor.execute("analyzer", writer.name, {"text": "x"})
+            self.assertEqual(executor.execute("analyzer", reader.name, {"text": "x"}), "ok")
+            self.assertEqual(mcp.calls, [reader.name])
+
+    def test_report_endpoint(self):
+        from app.reports import report_filename, run_report
+        self.assertIsNone(run_report({"id": "r1", "workflow": "analysis", "result": ""}))
+        failed = run_report({
+            "id": "r1", "workflow": "bugfix", "status": "failed", "task": "t",
+            "result": "QA report", "error": "QA failed", "created_at": "x",
+        })
+        self.assertIn("did not complete (QA failed)", failed)
+        self.assertEqual(report_filename({"id": "a/b", "workflow": "../x"}), "x-ab.md")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            settings = self._settings(root, snapshots=False, port=port)
+            manager = WorkflowManager(settings)
+            server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(manager, settings))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                def get(path):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    conn.request("GET", path, headers={"Host": f"127.0.0.1:{port}"})
+                    response = conn.getresponse()
+                    body = response.read().decode("utf-8")
+                    headers = dict(response.getheaders())
+                    conn.close()
+                    return response.status, headers, body
+
+                self.assertEqual(get("/api/runs/nope/report")[0], 404)
+                run = manager.create_run("Plan a CSV export", workflow="brainstorming")
+                wait_for_run(manager, run["id"], approve=False)
+                status, headers, body = get(f"/api/runs/{run['id']}/report")
+                self.assertEqual(status, 200, body)
+                self.assertTrue(headers["Content-Type"].startswith("text/markdown"))
+                self.assertIn(f'filename="brainstorming-{run["id"]}.md"', headers["Content-Disposition"])
+                self.assertTrue(body.startswith("# Brainstorming report\n"))
+                self.assertIn("Plan a CSV export", body)
+            finally:
+                server.shutdown()
+                server.server_close()
+        from app.dashboard import DASHBOARD_HTML
+        from app.openapi import OPENAPI
+        self.assertIn("/report", DASHBOARD_HTML)
+        self.assertIn("/api/runs/{run_id}/report", OPENAPI["paths"])

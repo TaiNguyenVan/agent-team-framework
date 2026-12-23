@@ -58,7 +58,7 @@ Tool của server `github` tên `search_code` hiện với model là `mcp__githu
 ## Duyệt và bảo vệ
 
 - **Mọi tool MCP đều phải duyệt**, trừ tool liệt kê trong `read_only`. Server tự mô tả tool của nó, kể cả gợi ý "chỉ đọc", nên chỉ file cấu hình của bạn mới đánh dấu được tool nào an toàn. Thẻ duyệt hiện server, tên tool và tham số.
-- Workflow chỉ đọc (`code-review`) chỉ nhận tool `read_only`.
+- Workflow chỉ đọc (`code-review`, `analysis`, `brainstorming`) chỉ nhận tool `read_only`.
 - Sau khi server dashboard chết, Resume không tự chạy lại một tool MCP cần duyệt đã được duyệt mà chưa ghi được kết quả: nó hỏi lại như `run_command`, vì tool có thể đã chạy.
 - **Docker sandbox:** MCP server chạy trên máy này, không trong container của run. Với `AGENT_SANDBOX=docker` và `AGENT_SANDBOX_REQUIRE=1`, tool MCP cần duyệt bị từ chối trước khi hỏi duyệt, trừ khi server có `"allow_unsandboxed": true`.
 - Server stdio nhận cùng môi trường như `run_command`: biến trông như secret (`AI_*`, `ANTHROPIC_API_KEY`, tên có `TOKEN`, `SECRET`...) bị bỏ. Server cần secret nào thì đưa qua `env`.

@@ -39,6 +39,7 @@ DASHBOARD_HTML = r'''<!doctype html>
     .slowest { margin:4px 0 0; padding-left:16px; color:#8fb8dd; font-size:12px; }
     .verdict { font-size:12px; margin-top:4px; } .verdict.pass{color:var(--green)} .verdict.fail{color:var(--red); font-weight:bold}
     .fixloop { border:1px dashed var(--orange); padding:8px; margin:8px 0; }
+    .report { border:1px solid var(--green); padding:8px; margin:0 0 12px; white-space:pre-wrap; word-break:break-word; max-height:60vh; overflow:auto; }
     .fixloop ol { margin:4px 0 0; padding-left:18px; } .fixloop li { margin:0 0 4px; white-space:pre-wrap; word-break:break-word; }
     @media (max-width:1100px){ main{grid-template-columns:260px minmax(0,1fr);} #right{grid-column:1/-1;} }
   </style>
@@ -75,6 +76,7 @@ DASHBOARD_HTML = r'''<!doctype html>
     <div id="tree"></div>
   </section>
   <section id="right">
+    <div id="report"></div>
     <h2>Events / output</h2>
     <div id="events" class="muted">Events sẽ hiện tại đây.</div>
   </section>
@@ -83,6 +85,7 @@ DASHBOARD_HTML = r'''<!doctype html>
 let currentRunId = null;
 let shownApprovals = null;
 let shownFixLoop = null;
+let shownReport = null;
 let timer = null;
 const FINAL = ['completed','failed','cancelled','interrupted'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -265,6 +268,15 @@ async function poll(){
   const fix = run.fix_loop;
   const fixKey = currentRunId + ':' + (fix ? `${(fix.attempts||[]).length}:${fix.failed}` : '');
   if (fixKey !== shownFixLoop) { shownFixLoop = fixKey; document.getElementById('fixLoop').innerHTML = fixLoopHtml(fix); }
+  // The run's result (e.g. the analysis or brainstorming report), redrawn
+  // only when it changes so a selection or the scroll position stays.
+  const reportKey = currentRunId + ':' + (run.result || '');
+  if (reportKey !== shownReport) {
+    shownReport = reportKey;
+    document.getElementById('report').innerHTML = run.result
+      ? `<h2>Kết quả</h2><p><a href="/api/runs/${encodeURIComponent(run.id)}/report" download="${esc(run.workflow)}-${esc(run.id)}.md">Tải báo cáo (.md)</a></p><div class="report">${esc(run.result)}</div>`
+      : '';
+  }
   const activity = run.activity || {};
   renderTree(run.agents, run.agent_status || {}, usage.agents || {}, activity, run.stuck_after_seconds, times.agents || {}, run.fix_loop);
   const stuck = Object.entries(activity).filter(([,a])=>a.stuck).map(([id])=>id);

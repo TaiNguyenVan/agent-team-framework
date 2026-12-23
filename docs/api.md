@@ -130,7 +130,7 @@ Request:
 
 Trường tùy chọn:
 
-- `workflow`: `feature` (mặc định), `bugfix` hoặc `code-review`.
+- `workflow`: `feature` (mặc định), `bugfix`, `code-review`, `analysis` hoặc `brainstorming`.
 - `target`: git ref hoặc range, vd. `main...dev`, `HEAD~1..HEAD`. Bắt buộc với `code-review`; workspace phải là thư mục gốc của git repository.
 
 ```json
@@ -390,6 +390,33 @@ data: {"id":1,"type":"AGENT_STARTED","agent_id":"po"}
 ```
 
 Stream kết thúc khi run ở trạng thái `completed`, `failed`, `cancelled` hoặc `interrupted` và đã gửi hết event. Sau khi Resume, mở stream mới để theo dõi tiếp.
+
+## GET /api/runs/{run_id}/report
+
+`result` của run (output của `result_agent`) dưới dạng báo cáo Markdown, có thêm phần đầu: workflow, task, run. Dùng cho mọi workflow, nhưng hữu ích nhất với `analysis` và `brainstorming`, vốn chỉ cho ra báo cáo. Dashboard có link "Tải báo cáo (.md)" tới đây.
+
+```http
+GET /api/runs/{run_id}/report
+```
+
+- `200`, `Content-Type: text/markdown; charset=utf-8`, `Content-Disposition: inline; filename="<workflow>-<run_id>.md"`.
+- `404` khi không có run này, hoặc run chưa có `result` (còn đang chạy, bị cancel hoặc lỗi trước khi xong).
+
+```markdown
+# Analysis report
+
+- Workflow: Analysis (`analysis`), read-only
+- Run: `abc123`, completed, started 2026-12-23T00:00:00+00:00
+
+## Task
+
+Why does average() crash on an empty list?
+
+---
+
+## Summary
+...
+```
 
 ## POST /api/runs/{run_id}/approve
 

@@ -27,7 +27,7 @@ OPENAPI = {
         },
         "/api/workflows": {
             "get": {
-                "summary": "List workflows a run can use (feature, bugfix, code-review)",
+                "summary": "List workflows a run can use (feature, bugfix, code-review, analysis, brainstorming)",
                 "responses": {"200": {"description": "Workflow list"}},
             }
         },
@@ -49,7 +49,7 @@ OPENAPI = {
                                     "task": {"type": "string"},
                                     "workflow": {
                                         "type": "string",
-                                        "enum": ["feature", "bugfix", "code-review"],
+                                        "enum": ["feature", "bugfix", "code-review", "analysis", "brainstorming"],
                                         "default": "feature",
                                     },
                                     "target": {
@@ -94,6 +94,19 @@ OPENAPI = {
                     {"name": "after_id", "in": "query", "required": False, "schema": {"type": "integer", "default": 0}},
                 ],
                 "responses": {"200": {"description": "Event list"}},
+            }
+        },
+        "/api/runs/{run_id}/report": {
+            "get": {
+                "summary": "The run's result as a Markdown report (for example the analysis "
+                "or brainstorming report), with the workflow, task and run on top",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "Markdown report", "content": {"text/markdown": {}}},
+                    "404": {"description": "Run not found, or it has no result yet"},
+                },
             }
         },
         "/api/runs/{run_id}/stream": {
