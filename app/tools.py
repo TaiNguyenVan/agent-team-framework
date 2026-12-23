@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from .sandbox import CommandPolicy, CommandRefused, RunSandbox, SandboxUnavailable
+
 ApprovalCallback = Callable[[str, str, dict[str, Any]], bool]
 
 TOOL_SCHEMAS: dict[str, dict] = {
@@ -174,6 +176,33 @@ def is_secret_path(parts: tuple[str, ...] | list[str]) -> bool:
     return any(name.endswith(suffix) for suffix in SECRET_SUFFIXES)
 
 
+def find_secret_paths(workspace: Path, limit: int = 500) -> list[tuple[str, bool]]:
+    """Secret files and folders in the workspace, as (POSIX path, is_folder).
+
+    Used to hide them inside the Docker sandbox. Ignored folders such as
+    node_modules are not searched; secret folders are not entered.
+    """
+    root = workspace.resolve()
+    found: list[tuple[str, bool]] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        current = Path(dirpath)
+        keep = []
+        for name in dirnames:
+            relative = (current / name).relative_to(root)
+            if is_secret_path(relative.parts):
+                found.append((relative.as_posix(), True))
+            elif name not in IGNORED_DIRS:
+                keep.append(name)
+        dirnames[:] = keep
+        for name in filenames:
+            relative = (current / name).relative_to(root)
+            if is_secret_path(relative.parts) and not (current / name).is_symlink():
+                found.append((relative.as_posix(), False))
+        if len(found) >= limit:
+            break
+    return sorted(found[:limit])
+
+
 # git pathspecs that keep the same files out of git_diff and git_show.
 GIT_SECRET_EXCLUDES = [
     *(f":(exclude,glob,icase)**/{name}" for name in sorted(SECRET_FILE_NAMES)),
@@ -267,10 +296,21 @@ class ToolError(RuntimeError):
 class ToolExecutor:
     """Workspace-sandboxed tools with approval gates for side effects."""
 
-    def __init__(self, workspace: Path, approval_callback: ApprovalCallback):
+    def __init__(
+        self,
+        workspace: Path,
+        approval_callback: ApprovalCallback,
+        policy: CommandPolicy | None = None,
+        sandbox: RunSandbox | None = None,
+        command_timeout_seconds: int = 120,
+    ):
         self.workspace = workspace.resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.approval_callback = approval_callback
+        self.policy = policy or CommandPolicy()
+        # None: commands run on this computer (the host).
+        self.sandbox = sandbox
+        self.command_timeout_seconds = command_timeout_seconds
 
     def schemas_for(self, names: tuple[str, ...]) -> list[dict]:
         return [TOOL_SCHEMAS[name] for name in names if name in TOOL_SCHEMAS]
@@ -279,8 +319,15 @@ class ToolExecutor:
         if name not in TOOL_SCHEMAS:
             raise ToolError(f"Unknown tool: {name}")
 
+        payload = arguments
+        if name == "run_command":
+            # Refuse a command the policy does not allow before asking the
+            # user, and tell them where an approved command will run.
+            self._command_args(arguments.get("command", ""))
+            payload = {**arguments, "sandbox": self._sandbox_kind()}
+
         if name in APPROVAL_REQUIRED:
-            approved = self.approval_callback(agent_id, name, arguments)
+            approved = self.approval_callback(agent_id, name, payload)
             if not approved:
                 return f"User rejected {name}. Do not retry the same action without a new plan."
 
@@ -401,28 +448,55 @@ class ToolExecutor:
         target.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} characters to {path}"
 
-    def _tool_run_command(self, command: str) -> str:
-        # Approval has already happened in execute(). shell=False avoids a
-        # second shell interpretation layer; the command is still powerful,
-        # so the approval UI must show it exactly.
+    def _sandbox_kind(self) -> str:
+        """Where the next command runs: "docker" or "host"; starts the sandbox."""
+        if self.sandbox is None:
+            return "host"
+        try:
+            return self.sandbox.prepare()
+        except SandboxUnavailable as exc:
+            raise ToolError(str(exc)) from exc
+
+    def _command_args(self, command: str) -> list[str]:
+        """Split the command and check it against the command policy."""
         try:
             args = split_command(command)
         except ValueError as exc:
             raise ToolError(f"Cannot parse command: {exc}") from exc
         if not args:
             raise ToolError("Empty command")
-        env = command_env()
-        args[0] = self._find_program(args[0], env)
-        completed = subprocess.run(
-            args,
-            cwd=self.workspace,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=120,
-            check=False,
-        )
-        output = (completed.stdout + "\n" + completed.stderr).strip()
+        in_docker = self._sandbox_kind() == "docker"
+        try:
+            self.policy.check(args, self.workspace, check_paths=not in_docker)
+        except CommandRefused as exc:
+            raise ToolError(f"Command refused: {exc}") from exc
+        return args
+
+    def _tool_run_command(self, command: str) -> str:
+        # Approval has already happened in execute(). shell=False avoids a
+        # second shell interpretation layer; the command is still powerful,
+        # so the approval UI must show it exactly.
+        args = self._command_args(command)
+        timeout = self.command_timeout_seconds
+        try:
+            if self._sandbox_kind() == "docker":
+                completed = self.sandbox.exec(args, timeout)
+            else:
+                env = command_env()
+                args[0] = self._find_program(args[0], env)
+                completed = subprocess.run(
+                    args,
+                    cwd=self.workspace,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=timeout,
+                    check=False,
+                    stdin=subprocess.DEVNULL,
+                )
+        except subprocess.TimeoutExpired as exc:
+            raise ToolError(f"Command timed out after {timeout} seconds") from exc
+        output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
         return f"exit_code={completed.returncode}\n{output[:20000]}"
 
     def _find_program(self, program: str, env: dict[str, str]) -> str:

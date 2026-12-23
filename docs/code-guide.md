@@ -22,6 +22,7 @@ if __name__ == "__main__":
 | `app/provider.py` | Gọi AI, streaming, phân loại lỗi có thử lại được không | Thêm Claude, gateway đặc biệt |
 | `app/retry.py` | Lỗi nào thử lại, chờ bao lâu (backoff, `Retry-After`) | Đổi chính sách retry |
 | `app/tools.py` | Tool file/shell và sandbox | Thêm MCP/tool mới, diff/patch |
+| `app/sandbox.py` | Danh sách lệnh cho `run_command` và Docker sandbox | Đổi danh sách mặc định, thêm kiểu sandbox |
 | `app/store.py` | SQLite (WAL) runs/events/approvals/checkpoints, nhật ký bước, snapshot | Thêm memory, cost, session, profile |
 | `app/workflow.py` | Điều phối team, approval, cancel, retry, checkpoint, nhật ký bước và Resume giữa bước, heartbeat | Song song hóa, vòng lặp sửa lỗi |
 | `app/snapshots.py` | Snapshot và khôi phục workspace bằng git, không đụng branch/index | Diff giữa các bước trên dashboard |

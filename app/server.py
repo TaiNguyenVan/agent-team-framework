@@ -13,6 +13,7 @@ from .agents import agent_tree
 from .config import Settings
 from .dashboard import DASHBOARD_HTML
 from .openapi import OPENAPI
+from .sandbox import DockerSandbox
 from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
 from .workflows import workflow_list
 
@@ -236,6 +237,19 @@ def make_handler(manager: WorkflowManager, settings: Settings):
     return Handler
 
 
+def sandbox_summary(settings: Settings) -> str:
+    """One line on where run_command runs, with a warning if Docker is missing."""
+    if settings.sandbox != "docker":
+        return "on this computer, limited by the command policy (AGENT_SANDBOX=docker for a container)"
+    reason = DockerSandbox(settings.workspace, settings.docker_config(), "check").unavailable_reason()
+    network = "no network" if settings.sandbox_network == "none" else f"network {settings.sandbox_network}"
+    if reason is None:
+        return f"Docker sandbox, image {settings.sandbox_image}, {network}"
+    if settings.sandbox_require:
+        return f"WARNING: {reason}; run_command will fail (AGENT_SANDBOX_REQUIRE=1)"
+    return f"WARNING: {reason}; commands will run on this computer with the command policy"
+
+
 def serve(settings: Settings | None = None) -> None:
     settings = settings or Settings.from_env()
     if not is_loopback_host(settings.host):
@@ -251,6 +265,9 @@ def serve(settings: Settings | None = None) -> None:
     print(f"API docs:  http://{settings.host}:{settings.port}/docs")
     print(f"Provider:  {settings.provider_mode} / model={settings.model}")
     print(f"Workspace: {settings.workspace.resolve()}")
+    print(f"Commands:  {sandbox_summary(settings)}")
+    if manager.leftover_sandboxes_removed:
+        print(f"Removed {manager.leftover_sandboxes_removed} sandbox container(s) left by a stopped server")
     if manager.interrupted_on_start:
         print(f"Interrupted runs found: {len(manager.interrupted_on_start)}")
         if settings.auto_resume:

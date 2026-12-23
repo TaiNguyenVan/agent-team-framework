@@ -141,6 +141,17 @@ Mọi cấu hình đến từ biến môi trường; file `.env` không được
 | `AGENT_SNAPSHOTS` | `1` | Snapshot workspace bằng git trước run và sau mỗi bước, khi workspace là thư mục gốc của một git repo. Không đụng tới branch, index hay file của bạn. `0` để tắt |
 | `AGENT_AUTO_RESUME` | `0` | `1` để server tự Resume các run bị ngắt (`interrupted`) khi khởi động lại, khỏi phải bấm. Không tự khôi phục workspace |
 | `AGENT_AUTO_RESUME_MAX` | `3` | Một run được tự Resume tối đa bấy nhiêu lần, để bước làm sập server không lặp mãi |
+| `AGENT_COMMAND_ALLOW` | Danh sách mặc định | Chương trình `run_command` được chạy, cách nhau bằng dấu phẩy. `+cargo,rustup` thêm vào danh sách mặc định, `pytest,npm` thay hẳn, `*` cho mọi chương trình không bị chặn |
+| `AGENT_COMMAND_DENY` | Danh sách mặc định | Lệnh luôn bị chặn, kể cả khi allow là `*`. Một mục có thể là chương trình (`curl`) hoặc chương trình và lệnh con (`git push`). `+make` thêm vào danh sách mặc định |
+| `AGENT_COMMAND_TIMEOUT` | `120` | Số giây tối đa cho một lệnh |
+| `AGENT_SANDBOX` | Rỗng | `docker` để chạy mỗi lệnh trong container Docker riêng của run. Rỗng hoặc `host` là chạy trên máy này |
+| `AGENT_SANDBOX_REQUIRE` | `0` | `1` để từ chối chạy lệnh khi đã chọn Docker mà Docker không dùng được, thay vì chạy trên máy này |
+| `AGENT_SANDBOX_IMAGE` | `python:3.12-slim` | Image của container. Image phải có sẵn công cụ project cần (Node, git...) |
+| `AGENT_SANDBOX_NETWORK` | `off` | `on` cho container ra mạng (Docker network `bridge`), hoặc tên một Docker network. Mặc định không có mạng |
+| `AGENT_SANDBOX_MEMORY` | `1g` | Giới hạn RAM của container |
+| `AGENT_SANDBOX_CPUS` | `1` | Số CPU container được dùng |
+| `AGENT_SANDBOX_PIDS` | `256` | Số tiến trình tối đa trong container |
+| `AGENT_SANDBOX_USER` | Tự chọn | User chạy lệnh trong container. Mặc định là uid:gid của bạn trên Linux/macOS, `1000:1000` trên Windows |
 
 Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 
@@ -238,7 +249,7 @@ agent-team-framework/
 
 - API không có xác thực, nên server chỉ chạy trên địa chỉ loopback và từ chối request có `Host` hoặc `Origin` không phải local, cũng như POST không phải JSON. Không mở server ra mạng khi chưa thêm xác thực.
 - Agent chỉ đọc/ghi trong `AGENT_WORKSPACE`; symlink trỏ ra ngoài và đường dẫn trong `.git/` bị chặn.
-- `write_file` và `run_command` luôn chờ người dùng phê duyệt. `run_command` không có sandbox nào khác ngoài bước phê duyệt, nên chỉ trỏ `AGENT_WORKSPACE` tới một project thật khi đã hiểu rõ luồng này. Lệnh chạy không nhận các biến môi trường trông như secret (`AI_*`, `COMPANY_AI_*`, tên có `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`...).
+- `write_file` và `run_command` luôn chờ người dùng phê duyệt. `run_command` chỉ chạy các chương trình trong danh sách cho phép (công cụ test, build, package; không shell, không `curl`, không `git push`...), luôn trong workspace. Bật `AGENT_SANDBOX=docker` để mỗi run chạy lệnh trong một container chỉ thấy workspace, không có mạng và không có secret; không có Docker thì lệnh chạy trên máy với danh sách lệnh. Xem [Giới hạn và sandbox cho `run_command`](docs/configuration.md#giới-hạn-và-sandbox-cho-run_command). Lệnh chạy không nhận các biến môi trường trông như secret (`AI_*`, `COMPANY_AI_*`, tên có `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`...).
 - Agent không đọc được file secret như `.env`, `.env.*` (trừ `.env.example`), `*.pem`, `*.key`, `id_rsa` hay thư mục `.ssh`, `.aws`. Các file này cũng bị bỏ khỏi kết quả liệt kê, tìm kiếm và git diff.
 - API key chỉ đọc từ biến môi trường, không ghi vào database, event log hay dashboard.
 

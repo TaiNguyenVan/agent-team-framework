@@ -166,7 +166,7 @@ Các trường chính:
 | `result` | Output QA cuối cùng khi hoàn thành |
 | `error` | Lỗi nếu run thất bại/bị hủy |
 | `events` | Toàn bộ event theo thứ tự |
-| `approvals` | Toàn bộ approval của run |
+| `approvals` | Toàn bộ approval của run. `payload` là tham số của tool; với `run_command` có thêm `sandbox` (`docker` hoặc `host`) cho biết lệnh sẽ chạy ở đâu. Lệnh bị danh sách lệnh chặn không tạo approval |
 | `agent_status` | Trạng thái từng agent. Run không chạy trong process hiện tại thì suy ra từ checkpoint |
 | `agents` | Cây agent để dashboard render |
 | `token_usage` | Số token theo từng agent và tổng của run, xem bên dưới |
@@ -367,6 +367,9 @@ http://127.0.0.1:8765/docs/architecture.md
 | `APPROVAL_REUSED` | Quyết định approval đã ghi được dùng lại. `data.approval_id`, `data.approved`, `data.action` |
 | `WORKSPACE_SNAPSHOT_SKIPPED` | Không snapshot được vì workspace không phải git repo gốc hoặc thiếu git. `data.reason` |
 | `WORKSPACE_SNAPSHOT_FAILED` | Một lần snapshot lỗi; run vẫn chạy. `data.step_index`, `data.error` |
+| `SANDBOX_STARTED` | Container Docker của run được tạo (lệnh đầu tiên). `data.container`, `data.image`, `data.network`, `data.memory`, `data.cpus`, `data.pids` |
+| `SANDBOX_UNAVAILABLE` | `AGENT_SANDBOX=docker` nhưng Docker không dùng được; lệnh chạy trên máy. `data.reason` |
+| `SANDBOX_STOPPED` | Container bị xóa khi run kết thúc, hoặc khi một lệnh quá giờ (`data.reason` là `timeout`) |
 | `WORKSPACE_RESTORED` | Workspace được khôi phục khi Resume. `data.commit`, `data.step_index`, `data.before_restore`, `data.restored`, `data.deleted` |
 | `MODEL_CALL_RETRY` | Gọi model lỗi tạm thời, sẽ thử lại. `data.attempt`, `data.max_attempts`, `data.delay_seconds`, `data.error`, `data.status`, `data.retry_after` |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |

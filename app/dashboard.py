@@ -83,7 +83,7 @@ async function api(path, options={}) {
 }
 async function loadMeta(){
   const h = await api('/health');
-  document.getElementById('meta').textContent = `${h.provider_mode} · ${h.model}`;
+  document.getElementById('meta').textContent = `${h.provider_mode} · ${h.model} · lệnh: ${h.sandbox==='docker'?'Docker sandbox':'trên máy'}`;
   const agents = await api('/api/agents');
   renderTree(agents.agents, {});
   workflows = (await api('/api/workflows')).workflows;

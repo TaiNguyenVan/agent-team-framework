@@ -23,7 +23,7 @@ Mục tiêu: dùng hằng ngày ở công ty một cách an toàn.
 - Retry khi gọi model lỗi tạm thời. (Đã có.)
 - Thêm cấu hình profile Company rõ ràng.
 - Chặn đọc file secret mặc định. (Đã có cho tool file và git tool.)
-- Allowlist lệnh build/test thường dùng.
+- Allowlist lệnh build/test thường dùng. (Đã có, cùng Docker sandbox tùy chọn cho `run_command`.)
 - Hiển thị diff trước/sau khi Developer sửa file.
 - Nối MCP công ty từng server một.
 - Nạp skill công ty theo vai trò.

@@ -2000,3 +2000,387 @@ class AutoResumeTests(CrashTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- Command policy and Docker sandbox ---------------------------------------
+
+from app.sandbox import (
+    CommandPolicy, CommandRefused, DockerConfig, DockerSandbox, RunSandbox, network_option,
+    program_name,
+)
+from app.tools import find_secret_paths
+
+
+class FakeDocker:
+    """Records docker commands and answers them like a working Docker."""
+
+    def __init__(self, exec_result=None, exec_timeout=False):
+        self.calls: list[list[str]] = []
+        self.exec_result = exec_result or subprocess.CompletedProcess([], 0, "tests ok\n", "")
+        self.exec_timeout = exec_timeout
+
+    def __call__(self, args, **kwargs):
+        self.calls.append(list(args))
+        sub = args[1]
+        if sub == "version":
+            return subprocess.CompletedProcess(args, 0, "27.0.0\n", "")
+        if sub == "exec":
+            if self.exec_timeout:
+                raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+            return self.exec_result
+        if sub == "ps":
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def of(self, sub):
+        return [call for call in self.calls if call[1] == sub]
+
+
+class CommandPolicyTests(unittest.TestCase):
+    def check(self, command, policy=None, workspace=None, check_paths=True):
+        from app.tools import split_command
+        root = workspace or Path(tempfile.gettempdir())
+        (policy or CommandPolicy()).check(split_command(command, windows=False), root, check_paths)
+
+    def test_program_names_ignore_folder_suffix_and_version(self):
+        self.assertEqual(program_name("/usr/bin/python3.12"), "python")
+        self.assertEqual(program_name(r"C:\Python312\python.exe"), "python")
+        self.assertEqual(program_name("npm.cmd"), "npm")
+        self.assertEqual(program_name("./gradlew"), "gradlew")
+
+    def test_default_lists(self):
+        for command in ("python -m pytest", "pytest -q", "npm test", "git status", "git log -5"):
+            self.check(command)
+        for command in ("bash -c id", "sh x.sh", "curl https://example.com", "sudo ls",
+                        "git push origin main", "git --no-pager push", "npm publish",
+                        "powershell -c x", "rustup update"):
+            with self.assertRaises(CommandRefused, msg=command):
+                self.check(command)
+
+    def test_git_options_that_run_programs_or_leave_the_workspace_are_refused(self):
+        for command in ("git -c core.pager=x log", "git -C .. status", "git --git-dir=x log",
+                        "git --exec-path=x status"):
+            with self.assertRaises(CommandRefused, msg=command):
+                self.check(command)
+
+    def test_lists_can_be_extended_replaced_or_opened(self):
+        extended = CommandPolicy.parse("+rustup", None)
+        self.check("rustup update", extended)
+        self.check("python x.py", extended)
+        replaced = CommandPolicy.parse("pytest", None)
+        self.check("pytest", replaced)
+        with self.assertRaises(CommandRefused):
+            self.check("python x.py", replaced)
+        anything = CommandPolicy.parse("*", None)
+        self.check("rustup update", anything)
+        with self.assertRaises(CommandRefused):
+            self.check("bash -c id", anything)  # the deny list still applies
+        no_push = CommandPolicy.parse(None, "+git commit")
+        with self.assertRaises(CommandRefused):
+            self.check("git commit -m x", no_push)
+        with self.assertRaises(CommandRefused):
+            self.check("git push", no_push)
+        with mock.patch.dict(os.environ, {"AGENT_COMMAND_ALLOW": "+rustup", "AGENT_COMMAND_DENY": "+make"}):
+            settings = Settings.from_env()
+        self.check("rustup update", settings.command_policy())
+        with self.assertRaises(CommandRefused):
+            self.check("make all", settings.command_policy())
+
+    def test_arguments_outside_the_workspace_are_refused_on_the_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            for command in ("cat /etc/passwd", "cat ../secret.txt", "cat src/../../x",
+                            "cat ~/.ssh/id_rsa", "ls --dir=/etc/ssh", "./../../bin/ls"):
+                with self.assertRaises(CommandRefused, msg=command):
+                    self.check(command, workspace=root)
+            inside = (root / "src").resolve().as_posix()
+            for command in ("cat src/../README.md", f"ls {inside}", "pip download https://example.com/x",
+                            "python -c print(1)", "ls -la"):
+                self.check(command, workspace=root)
+            # Inside the container those paths are the container's own.
+            self.check("cat /etc/os-release", workspace=root, check_paths=False)
+
+    def test_dot_git_is_refused_everywhere(self):
+        for check_paths in (True, False):
+            with self.assertRaises(CommandRefused):
+                self.check("cp hook .git/hooks/pre-commit", check_paths=check_paths)
+        self.check("cat .gitignore")
+
+    def test_refused_command_is_not_shown_for_approval(self):
+        asked = []
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(Path(tmp), approval_callback=lambda *a: asked.append(a) or True)
+            with self.assertRaises(ToolError) as caught:
+                executor.execute("developer", "run_command", {"command": "curl https://example.com"})
+            self.assertIn("Command refused", str(caught.exception))
+            self.assertEqual(asked, [])
+            executor.execute("developer", "run_command", {"command": f'"{sys.executable}" -c "print(1)"'})
+            self.assertEqual(asked[0][2]["sandbox"], "host")
+
+
+class SandboxSettingsTests(unittest.TestCase):
+    def test_defaults_and_environment(self):
+        settings = Settings()
+        self.assertEqual(settings.sandbox, "host")
+        self.assertEqual(settings.command_timeout_seconds, 120)
+        env = {
+            "AGENT_SANDBOX": "docker", "AGENT_SANDBOX_REQUIRE": "1", "AGENT_SANDBOX_IMAGE": "node:22",
+            "AGENT_SANDBOX_NETWORK": "on", "AGENT_SANDBOX_MEMORY": "2g", "AGENT_SANDBOX_CPUS": "2",
+            "AGENT_SANDBOX_PIDS": "100", "AGENT_COMMAND_TIMEOUT": "30",
+        }
+        with mock.patch.dict(os.environ, env):
+            settings = Settings.from_env()
+        self.assertEqual(
+            (settings.sandbox, settings.sandbox_require, settings.sandbox_image, settings.sandbox_network,
+             settings.sandbox_memory, settings.sandbox_cpus, settings.sandbox_pids,
+             settings.command_timeout_seconds),
+            ("docker", True, "node:22", "bridge", "2g", "2", 100, 30),
+        )
+        self.assertEqual(settings.public_dict()["sandbox"], "docker")
+        with mock.patch.dict(os.environ, {"AGENT_SANDBOX": "vm"}):
+            with self.assertRaises(ValueError):
+                Settings.from_env()
+
+    def test_network_option(self):
+        self.assertEqual(network_option(None), "none")
+        self.assertEqual(network_option("off"), "none")
+        self.assertEqual(network_option("1"), "bridge")
+        self.assertEqual(network_option("my-net"), "my-net")
+
+
+class DockerSandboxTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch("app.sandbox._which", return_value="/usr/bin/docker")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _workspace(self, root: Path) -> Path:
+        (root / ".git").mkdir()
+        (root / ".ssh").mkdir()
+        (root / "node_modules" / "pkg").mkdir(parents=True)
+        (root / "node_modules" / "pkg" / ".env").write_text("x", encoding="utf-8")
+        (root / "config").mkdir()
+        for name in (".env", ".env.example", "config/deploy.key", "app.py"):
+            (root / name).write_text("x", encoding="utf-8")
+        return root
+
+    def test_secret_paths_found_for_hiding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._workspace(Path(tmp))
+            self.assertEqual(
+                find_secret_paths(root),
+                [(".env", False), (".ssh", True), ("config/deploy.key", False)],
+            )
+
+    def test_container_is_isolated_and_limited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._workspace(Path(tmp))
+            docker = FakeDocker()
+            sandbox = DockerSandbox(root, DockerConfig(user="1000:1000"), "run1", "db1", docker,
+                                    hidden_paths=lambda: find_secret_paths(root))
+            with mock.patch.dict(os.environ, {"AI_API_KEY": "sk-never"}):
+                sandbox.start()
+            run = docker.of("run")[0]
+            text = " ".join(run)
+            pairs = {(run[i], run[i + 1]) for i in range(len(run) - 1)}
+            for pair in [("--network", "none"), ("--user", "1000:1000"), ("--memory", "1g"),
+                         ("--cpus", "1"), ("--pids-limit", "256"), ("--cap-drop", "ALL"),
+                         ("--security-opt", "no-new-privileges"), ("--workdir", "/workspace"),
+                         ("--label", "agent-team.db=db1")]:
+                self.assertIn(pair, pairs)
+            self.assertIn(f"type=bind,source={root.resolve()},target=/workspace", text)
+            self.assertIn(f"source={(root / '.git').resolve()},target=/workspace/.git,readonly", text)
+            self.assertIn("type=tmpfs,target=/workspace/.ssh", text)
+            self.assertIn("target=/workspace/.env,readonly", text)
+            self.assertIn("target=/workspace/config/deploy.key,readonly", text)
+            self.assertNotIn("/workspace/.env.example", text)
+            self.assertNotIn("sk-never", text)
+            self.assertNotIn("AI_API_KEY", text)
+            self.assertEqual(run[-2:], ["python:3.12-slim", "infinity"])
+            sandbox.stop()
+            self.assertEqual(docker.of("rm")[-1][-1], run[run.index("--name") + 1])
+
+    def test_commands_run_with_docker_exec(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = FakeDocker()
+            events = []
+            sandbox = RunSandbox("docker", root, "run1", runner=docker, on_event=lambda *e: events.append(e))
+            asked = []
+            executor = ToolExecutor(root, lambda *a: asked.append(a) or True, sandbox=sandbox)
+            output = executor.execute("developer", "run_command", {"command": "python -m pytest -q"})
+            self.assertEqual(output, "exit_code=0\ntests ok")
+            self.assertEqual(asked[0][2], {"command": "python -m pytest -q", "sandbox": "docker"})
+            exec_call = docker.of("exec")[0]
+            container = sandbox.docker.container
+            self.assertEqual(exec_call[1:], ["exec", "--workdir", "/workspace", container,
+                                             "python", "-m", "pytest", "-q"])
+            executor.execute("developer", "run_command", {"command": "./tools/gradlew build"})
+            self.assertEqual(docker.of("exec")[1][5:], ["/workspace/tools/gradlew", "build"])
+            # Paths outside the workspace do not exist in the container, so they are not refused.
+            executor.execute("developer", "run_command", {"command": "cat /etc/os-release"})
+            self.assertEqual(len(docker.of("run")), 1)  # one container for the run
+            sandbox.close()
+            self.assertEqual([e[0] for e in events], ["SANDBOX_STARTED", "SANDBOX_STOPPED"])
+
+    def test_timeout_removes_the_container_and_the_next_command_gets_a_new_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docker = FakeDocker(exec_timeout=True)
+            events = []
+            sandbox = RunSandbox("docker", root, "run1", runner=docker, on_event=lambda *e: events.append(e))
+            executor = ToolExecutor(root, lambda *a: True, sandbox=sandbox, command_timeout_seconds=3)
+            with self.assertRaises(ToolError) as caught:
+                executor.execute("developer", "run_command", {"command": "pytest"})
+            self.assertIn("timed out after 3 seconds", str(caught.exception))
+            self.assertEqual(len(docker.of("rm")), 1)
+            self.assertIsNone(sandbox.docker.container)
+            docker.exec_timeout = False
+            executor.execute("developer", "run_command", {"command": "pytest"})
+            self.assertEqual(len(docker.of("run")), 2)
+            self.assertEqual(events[1][2], {"reason": "timeout"})
+
+    def test_without_docker_commands_fall_back_to_the_host_with_a_message(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("app.sandbox._which", return_value=None):
+            root = Path(tmp)
+            events = []
+            sandbox = RunSandbox("docker", root, "run1", on_event=lambda *e: events.append(e))
+            asked = []
+            executor = ToolExecutor(root, lambda *a: asked.append(a) or True, sandbox=sandbox)
+            output = executor.execute(
+                "developer", "run_command", {"command": f'"{sys.executable}" -c "print(6*7)"'}
+            )
+            self.assertIn("42", output)
+            self.assertEqual(asked[0][2]["sandbox"], "host")
+            self.assertEqual(events[0][0], "SANDBOX_UNAVAILABLE")
+            self.assertIn("not installed", events[0][1])
+            # Back on the host, the path check applies again.
+            with self.assertRaises(ToolError):
+                executor.execute("developer", "run_command", {"command": "cat /etc/passwd"})
+
+    def test_require_refuses_commands_without_docker(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("app.sandbox._which", return_value=None):
+            sandbox = RunSandbox("docker", Path(tmp), "run1", require=True)
+            asked = []
+            executor = ToolExecutor(Path(tmp), lambda *a: asked.append(a) or True, sandbox=sandbox)
+            with self.assertRaises(ToolError) as caught:
+                executor.execute("developer", "run_command", {"command": "pytest"})
+            self.assertIn("AGENT_SANDBOX_REQUIRE", str(caught.exception))
+            self.assertEqual(asked, [])
+
+    def test_docker_that_is_not_running_counts_as_unavailable(self):
+        def stopped(args, **kwargs):
+            return subprocess.CompletedProcess(args, 1, "", "Cannot connect to the Docker daemon")
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = DockerSandbox(Path(tmp), DockerConfig(), "run1", runner=stopped)
+            self.assertIn("not running", sandbox.unavailable_reason())
+
+    def test_leftover_containers_of_this_database_are_removed(self):
+        docker = FakeDocker()
+        docker_ps = subprocess.CompletedProcess([], 0, "abc\ndef\n", "")
+
+        def runner(args, **kwargs):
+            docker.calls.append(list(args))
+            return docker_ps if args[1] == "ps" else subprocess.CompletedProcess(args, 0, "", "")
+        self.assertEqual(DockerSandbox.remove_leftovers(DockerConfig(), "db1", runner), 2)
+        self.assertIn("label=agent-team.db=db1", docker.of("ps")[0])
+        self.assertEqual(docker.of("rm")[0][-2:], ["abc", "def"])
+
+
+class WorkflowSandboxTests(CrashTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("app.sandbox._which", return_value="/usr/bin/docker")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_run_uses_one_container_and_removes_it_at_the_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FakeDocker()
+            settings = self._settings(Path(tmp), sandbox="docker", snapshots=False)
+            manager = WorkflowManager(settings, docker_runner=docker)
+            manager.provider = ScriptedDeveloper()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            command = [a for a in detail["approvals"] if a["action"] == "run_command"][0]
+            self.assertEqual(command["payload"]["sandbox"], "docker")
+            types = [e["type"] for e in detail["events"]]
+            self.assertIn("SANDBOX_STARTED", types)
+            self.assertLess(types.index("SANDBOX_STARTED"), types.index("SANDBOX_STOPPED"))
+            self.assertEqual(len(docker.of("run")), 1)
+            self.assertEqual(len(docker.of("rm")), 1)
+            self.assertEqual(manager._sandboxes, {})
+
+    def test_crash_and_resume_get_a_fresh_container(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = FakeDocker()
+            settings = self._settings(Path(tmp), sandbox="docker", snapshots=False)
+            provider = ScriptedDeveloper(crash_on_turn=2)
+            manager = WorkflowManager(settings, docker_runner=docker)
+            manager.provider = provider
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                for approval in manager.get_run_detail(run["id"])["approvals"]:
+                    if approval["status"] == "pending":
+                        manager.decide_approval(run["id"], approval["id"], "approved")
+                with manager._lock:
+                    if run["id"] not in manager._active:
+                        break
+                time.sleep(0.02)
+            self.assertEqual(len(docker.of("rm")), 1)  # removed even though the thread crashed
+            restarted = self._restart(settings, provider)
+            restarted.docker_runner = docker
+            restarted.resume_run(run["id"])
+            detail = wait_for_run(restarted, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            replayed = [e["data"]["tool"] for e in detail["events"] if e["type"] == "TOOL_CALL_REPLAYED"]
+            self.assertEqual(replayed, ["write_file", "run_command"])
+            self.assertEqual(len(docker.of("exec")), 1)  # the command was not run again
+
+
+@unittest.skipUnless(
+    os.getenv("AGENT_TEST_DOCKER") == "1", "set AGENT_TEST_DOCKER=1 to test with a real Docker"
+)
+class RealDockerTests(unittest.TestCase):
+    """Runs commands in a real container. Needs Docker running and the image
+    (AGENT_SANDBOX_IMAGE, default python:3.12-slim) pulled or pullable."""
+
+    def test_real_container(self):
+        image = os.getenv("AGENT_SANDBOX_IMAGE") or "python:3.12-slim"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if os.name != "nt":
+                os.chmod(root, 0o777)
+            (root / "hello.py").write_text(
+                "import os, socket\n"
+                "print('cwd', os.getcwd())\n"
+                "print('key', os.environ.get('AI_API_KEY', 'MISSING'))\n"
+                "print('home', sorted(os.listdir('/home')))\n"
+                "print('env', open('.env').read() or 'EMPTY')\n"
+                "try:\n"
+                "    socket.create_connection(('1.1.1.1', 53), timeout=3); print('net', 'ON')\n"
+                "except OSError:\n"
+                "    print('net', 'OFF')\n"
+                "open('made.txt', 'w').write('ok')\n",
+                encoding="utf-8",
+            )
+            (root / ".env").write_text("AI_API_KEY=needle\n", encoding="utf-8")
+            sandbox = RunSandbox("docker", root, f"test{os.getpid()}", config=DockerConfig(image=image),
+                                 hidden_paths=lambda: find_secret_paths(root))
+            executor = ToolExecutor(root, lambda *a: True, sandbox=sandbox)
+            try:
+                with mock.patch.dict(os.environ, {"AI_API_KEY": "sk-never"}):
+                    output = executor.execute("developer", "run_command", {"command": "python hello.py"})
+            finally:
+                sandbox.close()
+            self.assertTrue(output.startswith("exit_code=0"), output)
+            for line in ("cwd /workspace", "key MISSING", "env EMPTY", "net OFF"):
+                self.assertIn(line, output)
+            self.assertNotIn("needle", output)
+            self.assertEqual((root / "made.txt").read_text(encoding="utf-8"), "ok")
+            self.assertEqual((root / ".env").read_text(encoding="utf-8"), "AI_API_KEY=needle\n")

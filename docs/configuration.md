@@ -29,6 +29,59 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_SNAPSHOTS` | `1` | Snapshot workspace bằng git trước run và sau mỗi bước, khi workspace là thư mục gốc của một git repo. Không đụng tới branch, index hay file của bạn. `0` để tắt |
 | `AGENT_AUTO_RESUME` | `0` | `1` để server tự Resume các run bị ngắt (`interrupted`) khi khởi động lại, khỏi phải bấm. Không tự khôi phục workspace |
 | `AGENT_AUTO_RESUME_MAX` | `3` | Một run được tự Resume tối đa bấy nhiêu lần, để bước làm sập server không lặp mãi |
+| `AGENT_COMMAND_ALLOW` | Danh sách mặc định | Chương trình `run_command` được chạy, cách nhau bằng dấu phẩy. `+cargo,rustup` thêm vào danh sách mặc định, `pytest,npm` thay hẳn, `*` cho mọi chương trình không bị chặn |
+| `AGENT_COMMAND_DENY` | Danh sách mặc định | Lệnh luôn bị chặn, kể cả khi allow là `*`. Một mục có thể là chương trình (`curl`) hoặc chương trình và lệnh con (`git push`). `+make` thêm vào danh sách mặc định |
+| `AGENT_COMMAND_TIMEOUT` | `120` | Số giây tối đa cho một lệnh |
+| `AGENT_SANDBOX` | Rỗng | `docker` để chạy mỗi lệnh trong container Docker riêng của run. Rỗng hoặc `host` là chạy trên máy này |
+| `AGENT_SANDBOX_REQUIRE` | `0` | `1` để từ chối chạy lệnh khi đã chọn Docker mà Docker không dùng được, thay vì chạy trên máy này |
+| `AGENT_SANDBOX_IMAGE` | `python:3.12-slim` | Image của container. Image phải có sẵn công cụ project cần (Node, git...) |
+| `AGENT_SANDBOX_NETWORK` | `off` | `on` cho container ra mạng (Docker network `bridge`), hoặc tên một Docker network. Mặc định không có mạng |
+| `AGENT_SANDBOX_MEMORY` | `1g` | Giới hạn RAM của container |
+| `AGENT_SANDBOX_CPUS` | `1` | Số CPU container được dùng |
+| `AGENT_SANDBOX_PIDS` | `256` | Số tiến trình tối đa trong container |
+| `AGENT_SANDBOX_USER` | Tự chọn | User chạy lệnh trong container. Mặc định là uid:gid của bạn trên Linux/macOS, `1000:1000` trên Windows |
+
+## Giới hạn và sandbox cho `run_command`
+
+Lệnh của agent qua hai lớp, ngoài bước duyệt.
+
+**Danh sách lệnh, luôn bật.** Trước khi hỏi duyệt, server kiểm tra chương trình đầu tiên của lệnh. Lệnh không qua được bị trả lỗi cho agent và không hiện lên để duyệt.
+
+- Được chạy mặc định: công cụ test, build, lint và quản lý package (`python`, `pip`, `pytest`, `ruff`, `node`, `npm`, `npx`, `yarn`, `pnpm`, `git`, `go`, `cargo`, `dotnet`, `mvn`, `gradle`, `make`...) và vài lệnh file (`ls`, `cat`, `grep`, `cp`, `mv`, `rm`, `mkdir`...). Tên được so không phân biệt hoa thường, bỏ thư mục, đuôi `.exe`/`.cmd` và số phiên bản, nên `C:\Python312\python.exe` hay `python3.12` đều là `python`.
+- Luôn bị chặn: shell và chương trình chạy lệnh khác (`bash`, `sh`, `cmd`, `powershell`, `env`, `xargs`...), đổi quyền (`sudo`, `su`, `runas`), công cụ mạng (`curl`, `wget`, `ssh`, `scp`...), `docker`, `kubectl`, và các lệnh con đẩy dữ liệu đi hoặc đổi cấu hình như `git push`, `git remote`, `git config`, `npm publish`. `git -c`, `git -C`, `--git-dir`, `--work-tree`, `--exec-path` cũng bị chặn.
+- Lệnh luôn chạy trong thư mục workspace. Chương trình ghi kèm thư mục (`./gradlew`) phải nằm trong workspace. Không lệnh nào được nhắc tới đường dẫn trong `.git` (hook và config ở đó có thể làm git trên máy bạn chạy chương trình sau này).
+- Khi chạy trên máy này, tham số trỏ ra ngoài workspace bị chặn: đường dẫn tuyệt đối ngoài workspace, `..` đi ra ngoài, `~`. Đây chỉ là kiểm tra trên chữ: `python -c "..."` vẫn làm được mọi thứ user của bạn làm được, nên trên máy này bước duyệt vẫn là lớp bảo vệ chính.
+
+Đổi danh sách bằng `AGENT_COMMAND_ALLOW` và `AGENT_COMMAND_DENY`:
+
+```powershell
+# Thêm cargo và rustup vào danh sách được chạy
+$env:AGENT_COMMAND_ALLOW = "+cargo,rustup"
+# Chặn thêm git commit
+$env:AGENT_COMMAND_DENY = "+git commit"
+```
+
+**Docker sandbox, tùy chọn.** Với `AGENT_SANDBOX=docker`, mỗi run có một container riêng, tạo ở lệnh đầu tiên của run:
+
+- Chỉ thư mục workspace được gắn vào, ở `/workspace`. Thư mục home, `~/.ssh`, `.env` của server và mọi thứ khác trên máy không tồn tại với lệnh.
+- `.git` của workspace chỉ đọc. File secret trong workspace (`.env`, key, `.ssh`...) có lúc container khởi động bị che bằng file hoặc thư mục rỗng.
+- Lệnh chạy bằng user thường, không có capability nào, giới hạn RAM, CPU và số tiến trình, không nhận biến môi trường nào của server (kể cả `AI_API_KEY`), mặc định không có mạng.
+- Mỗi lệnh đã duyệt chạy bằng `docker exec`. Lệnh quá `AGENT_COMMAND_TIMEOUT` thì container bị xóa, lệnh sau có container mới. Run kết thúc (xong, lỗi, hủy) thì container bị xóa; file trong workspace vẫn giữ. Container mà server chết để lại được xóa khi server khởi động lại.
+- Approval của `run_command` có `payload.sandbox` là `docker` hoặc `host`, để bạn biết lệnh sẽ chạy ở đâu.
+
+```powershell
+docker pull python:3.12-slim
+$env:AGENT_SANDBOX = "docker"; py -3 main.py
+```
+
+Cần biết:
+
+- Máy phải cài Docker (Windows là Docker Desktop) và Docker phải đang chạy. Không có Docker thì server in cảnh báo lúc khởi động, run ghi event `SANDBOX_UNAVAILABLE` và lệnh chạy trên máy này với danh sách lệnh như trên. Đặt `AGENT_SANDBOX_REQUIRE=1` nếu muốn khi đó lệnh bị từ chối.
+- Image phải có công cụ project cần. `python:3.12-slim` không có git hay Node; dùng image khác (`AGENT_SANDBOX_IMAGE`) hoặc tự build một image. Kéo image trước (`docker pull`) để lệnh đầu tiên không phải chờ tải.
+- Không có mạng thì `pip install`, `npm install` lỗi. Bật bằng `AGENT_SANDBOX_NETWORK=on` khi cần.
+- Mỗi run chậm thêm khoảng một giây lúc tạo container.
+- Trên Linux, nếu chạy server bằng root, container mặc định chạy bằng `1000:1000`, user này có thể không ghi được vào workspace. Đặt `AGENT_SANDBOX_USER` cho phù hợp.
+- Container dùng chung nhân hệ điều hành với máy (Docker Desktop thì là máy ảo của nó), nên không kín tuyệt đối như máy ảo riêng, nhưng chặn được các rủi ro thường gặp.
 
 ## Chạy tiếp sau khi server chết
 

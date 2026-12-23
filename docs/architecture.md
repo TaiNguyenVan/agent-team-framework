@@ -243,7 +243,9 @@ Tool v0.1:
 - `write_file` — cần approval
 - `run_command` — cần approval
 
-Mọi đường dẫn đều bị giới hạn trong `AGENT_WORKSPACE`. Đây là sandbox ở mức ứng dụng, không thay thế sandbox hệ điều hành/container.
+Mọi đường dẫn của tool file đều bị giới hạn trong `AGENT_WORKSPACE`.
+
+`run_command` đi qua `CommandPolicy` (`app/sandbox.py`) trước khi hỏi duyệt: danh sách chương trình được phép/bị chặn, chương trình ghi kèm thư mục phải nằm trong workspace, không tham số nào trỏ vào `.git`, và khi chạy trên máy thì không tham số nào trỏ ra ngoài workspace. Với `AGENT_SANDBOX=docker`, `WorkflowManager` tạo cho mỗi run một `RunSandbox`; lệnh đầu tiên kiểm tra Docker và tạo container (`docker run` chỉ gắn workspace, `.git` chỉ đọc, file secret bị che), các lệnh sau chạy bằng `docker exec`, và `_run_workflow` xóa container trong `finally`. Docker không dùng được thì `SANDBOX_UNAVAILABLE` và lệnh chạy trên máy, trừ khi `AGENT_SANDBOX_REQUIRE=1`. Container có label `agent-team.db` theo file database, nên server khởi động lại xóa container mà nó để lại mà không đụng container của server khác.
 
 ## 10. Hướng mở rộng kiến trúc
 
