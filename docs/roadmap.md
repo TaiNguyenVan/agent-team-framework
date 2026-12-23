@@ -25,7 +25,7 @@ Mục tiêu: dùng hằng ngày ở công ty một cách an toàn.
 - Chặn đọc file secret mặc định. (Đã có cho tool file và git tool.)
 - Allowlist lệnh build/test thường dùng. (Đã có, cùng Docker sandbox tùy chọn cho `run_command`.)
 - Hiển thị diff trước/sau khi Developer sửa file. (Đã có: thẻ duyệt `write_file` hiện diff so với file hiện tại.)
-- Nối MCP công ty từng server một.
+- Nối MCP công ty từng server một. (Đã có MCP client: khai báo server trong `AGENT_MCP_CONFIG`, xem [mcp.md](mcp.md).)
 - Nạp skill công ty theo vai trò.
 - Lưu log/session riêng trong môi trường công ty.
 

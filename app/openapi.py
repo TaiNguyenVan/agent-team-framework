@@ -19,6 +19,12 @@ OPENAPI = {
                 "responses": {"200": {"description": "Agent tree"}},
             }
         },
+        "/api/mcp": {
+            "get": {
+                "summary": "List MCP servers from AGENT_MCP_CONFIG with their state and tools",
+                "responses": {"200": {"description": "MCP servers"}},
+            }
+        },
         "/api/workflows": {
             "get": {
                 "summary": "List workflows a run can use (feature, bugfix, code-review)",

@@ -123,6 +123,8 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                     self._send_json({"status": "ok", "version": __version__, **settings.public_dict()})
                 elif path == "/api/agents":
                     self._send_json({"agents": agent_tree()})
+                elif path == "/api/mcp":
+                    self._send_json({"servers": manager.mcp.status() if manager.mcp else []})
                 elif path == "/api/workflows":
                     self._send_json({"workflows": workflow_list()})
                 elif path == "/api/runs":
@@ -263,7 +265,11 @@ def serve(settings: Settings | None = None) -> None:
     print(f"Agile Agent Team {__version__}")
     print(f"Dashboard: http://{settings.host}:{settings.port}/")
     print(f"API docs:  http://{settings.host}:{settings.port}/docs")
-    print(f"Provider:  {settings.provider_mode} / model={settings.model}")
+    print(f"Provider:  {settings.provider_mode} / model={settings.model if settings.mock else settings.default_model()}")
+    if settings.models:
+        print(f"Models:    {', '.join(f'{a}={c.label()}' for a, c in settings.models.items())}")
+    if manager.mcp:
+        print(f"MCP:       {', '.join(s['name'] for s in manager.mcp.status())} (started on first use)")
     print(f"Workspace: {settings.workspace.resolve()}")
     print(f"Commands:  {sandbox_summary(settings)}")
     if manager.leftover_sandboxes_removed:
@@ -277,3 +283,5 @@ def serve(settings: Settings | None = None) -> None:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        manager.close()

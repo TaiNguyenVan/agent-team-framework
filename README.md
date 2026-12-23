@@ -149,6 +149,10 @@ Dashboard hiện model trên thẻ từng agent và số token theo từng model
 - Khối suy nghĩ (thinking) của Claude được gửi lại nguyên vẹn cùng kết quả tool trong cùng bước, và lưu vào nhật ký bước để Resume gửi lại đúng lịch sử.
 - HTTP 429, 5xx và 529 (quá tải) được thử lại như mọi provider.
 
+## Tool từ MCP server
+
+Đặt `AGENT_MCP_CONFIG` trỏ tới một file JSON `mcpServers` (cùng dạng nhiều MCP client dùng) để agent dùng tool của MCP server, qua stdio hoặc Streamable HTTP. Mọi tool MCP phải duyệt trừ tool bạn liệt kê trong `read_only`, và trường `agents` chọn agent nào được dùng server nào. Xem [docs/mcp.md](docs/mcp.md).
+
 ## Cấu hình
 
 Mọi cấu hình đến từ biến môi trường; file `.env` không được tự đọc.
@@ -269,6 +273,7 @@ agent-team-framework/
 │   ├── provider.py         # Mock provider + provider tương thích OpenAI
 │   ├── anthropic_provider.py # Provider Anthropic (Claude)
 │   ├── routing.py          # Model và provider của từng agent (AGENT_MODELS)
+│   ├── mcp.py              # MCP client: tool từ MCP server (AGENT_MCP_CONFIG)
 │   ├── tools.py            # Tool file/shell/git có giới hạn workspace và approval
 │   ├── store.py            # SQLite: runs/events/approvals
 │   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs

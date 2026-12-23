@@ -16,7 +16,8 @@ from .retry import retry_delay
 from .snapshots import SnapshotError, WorkspaceSnapshots
 from .store import Store
 from .sandbox import DockerSandbox, RunSandbox, database_label
-from .tools import ToolError, ToolExecutor, find_secret_paths, is_valid_git_target
+from .mcp import McpManager, load_config as load_mcp_config
+from .tools import ToolError, ToolExecutor, command_env, find_secret_paths, is_valid_git_target
 from . import timing
 from . import usage as token_usage
 from .verdicts import FAIL, VERDICT_INSTRUCTION, parse_verdict
@@ -226,6 +227,12 @@ class WorkflowManager:
         # agent_id -> (provider, ModelChoice) for agents AGENT_MODELS routes
         # away from the default provider; the rest use self.provider.
         self.role_providers = routing.build_roles(settings, AGENT_BY_ID)
+        # Tools from MCP servers (AGENT_MCP_CONFIG); servers start on first use.
+        self.mcp: McpManager | None = None
+        if settings.mcp_config:
+            self.mcp = McpManager(
+                load_mcp_config(settings.mcp_config, AGENT_BY_ID), settings.workspace, command_env
+            )
         self._cancel_flags: dict[str, threading.Event] = {}
         self._approval_waiters: dict[str, threading.Event] = {}
         self._approval_decisions: dict[str, bool] = {}
@@ -253,6 +260,11 @@ class WorkflowManager:
                 settings.docker_config(), self._db_label, runner=docker_runner
             )
         self._mark_interrupted_runs()
+
+    def close(self) -> None:
+        """Stop MCP servers this process started."""
+        if self.mcp:
+            self.mcp.close()
 
     def _provider_for(self, agent_id: str):
         role = self.role_providers.get(agent_id)
@@ -1328,14 +1340,29 @@ class WorkflowManager:
                 raise InterruptedError("Run cancelled by user")
             return decision
 
+        tools = effective_tools(workflow, step, agent)
+        mcp_tools = (
+            self.mcp.tools_for(
+                agent_id,
+                read_only=workflow.read_only,
+                on_event=lambda kind, message, data: self.store.add_event(
+                    run_id, kind, message, agent_id=agent_id, data=data
+                ),
+            )
+            if self.mcp
+            else []
+        )
+        tools = tools + tuple(t.name for t in mcp_tools if t.name not in tools)
         executor = ToolExecutor(
             self.settings.workspace,
             approval_callback=approve,
             policy=self.command_policy,
             sandbox=self._run_sandbox(run_id),
             command_timeout_seconds=self.settings.command_timeout_seconds,
+            mcp=self.mcp,
+            mcp_tools={t.name: t for t in mcp_tools},
+            sandbox_require=self.settings.sandbox == "docker" and self.settings.sandbox_require,
         )
-        tools = effective_tools(workflow, step, agent)
         tool_schemas = executor.schemas_for(tools) if tools else None
         replay = self._open_journal(run_id, step_index, agent_id, _fingerprint(messages, tools))
 
@@ -1483,7 +1510,10 @@ class WorkflowManager:
                 if known.get("approved") is False:
                     approval_plan.update(preset=False, approval_id=known["approval_id"])
                 elif known.get("approved") is True:
-                    if tool_name in REPLAY_UNSAFE_TOOLS:
+                    # An MCP tool with side effects may have run already, too.
+                    if tool_name in REPLAY_UNSAFE_TOOLS or (
+                        tool_name in executor.mcp_tools and executor.needs_approval(tool_name)
+                    ):
                         approval_plan["note"] = RESUME_NOTE
                     else:
                         approval_plan.update(preset=True, approval_id=known["approval_id"])
