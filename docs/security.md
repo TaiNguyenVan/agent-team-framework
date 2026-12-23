@@ -7,7 +7,8 @@
 - API key chỉ lấy từ biến môi trường.
 - API `/health` chỉ báo key đã cấu hình hay chưa, không trả giá trị key.
 - Agent chỉ truy cập file trong `AGENT_WORKSPACE`. Symlink trỏ ra ngoài workspace bị bỏ qua khi liệt kê/tìm kiếm và bị chặn khi đọc.
-- `write_file` không được ghi vào `.git/` (hook hoặc config có thể làm git chạy chương trình sau này, ngoài approval).
+- `write_file` không được ghi vào `.git/` (hook hoặc config có thể làm git chạy chương trình sau này, ngoài approval). Đường dẫn được kiểm tra trước khi hỏi duyệt, nên không bao giờ có approval cho một lần ghi sẽ bị từ chối.
+- Thẻ duyệt `write_file` hiện diff so với file hiện tại. Với file secret (`.env`, key...), nội dung cũ không được đưa vào diff hay lưu vào database, chỉ hiện nội dung mới.
 - Approval chỉ được quyết định một lần, và chỉ qua đúng run sở hữu nó.
 - Workflow `code-review` chỉ đọc: không có tool ghi file/chạy lệnh, và agent không chạy được tool không được cấp.
 - Ghi file và chạy lệnh cần approval.

@@ -166,10 +166,11 @@ Các trường chính:
 | `result` | Output QA cuối cùng khi hoàn thành |
 | `error` | Lỗi nếu run thất bại/bị hủy |
 | `events` | Toàn bộ event theo thứ tự |
-| `approvals` | Toàn bộ approval của run. `payload` là tham số của tool; với `run_command` có thêm `sandbox` (`docker` hoặc `host`) cho biết lệnh sẽ chạy ở đâu. Lệnh bị danh sách lệnh chặn không tạo approval |
+| `approvals` | Toàn bộ approval của run. `payload` là tham số của tool; với `run_command` có thêm `sandbox` (`docker` hoặc `host`) cho biết lệnh sẽ chạy ở đâu, với `write_file` có thêm `diff` (xem bên dưới). Lệnh bị danh sách lệnh chặn và đường dẫn ghi bị từ chối không tạo approval |
 | `agent_status` | Trạng thái từng agent. Run không chạy trong process hiện tại thì suy ra từ checkpoint |
 | `agents` | Cây agent để dashboard render |
 | `token_usage` | Số token theo từng agent và tổng của run, xem bên dưới |
+| `timing` | Thời gian gọi model và tool theo từng agent, tổng của run và các lần gọi chậm nhất, xem bên dưới |
 | `checkpoints` | Các bước đã xong: `step_index`, `agent_id`, `created_at` |
 | `resumable` | `true` nếu run có thể Resume ngay |
 | `resume_from` | Agent mà Resume sẽ chạy tiếp, hoặc `null` |
@@ -210,6 +211,58 @@ Trả `404` nếu không tìm thấy run.
 - Khi endpoint không trả `usage`, và luôn luôn ở mock mode, số token được ước tính khoảng 4 ký tự một token. Khi đó `estimated` là `true` và dashboard ghi "(ước tính)".
 - `model_calls` là số lần gọi model của agent đó, kể cả các vòng tool call.
 - Agent đã xong được tính từ event `AGENT_FINISHED`, nên tổng vẫn còn sau khi restart server. Agent đang chạy được cập nhật sau mỗi lần gọi model.
+
+### Diff của write_file
+
+Trước khi hỏi duyệt `write_file`, đường dẫn được kiểm tra (trong workspace, không vào `.git`, không phải thư mục). Đường dẫn bị từ chối thì trả lỗi cho agent và không tạo approval. Nếu hợp lệ, `payload.diff` so nội dung mới với file đang có:
+
+```json
+{
+  "format": "unified",
+  "new_file": false,
+  "unchanged": false,
+  "added": 1,
+  "removed": 1,
+  "truncated": false,
+  "omitted_lines": 0,
+  "note": null,
+  "old_size": 391,
+  "text": "--- a/app/greet.py\n+++ b/app/greet.py\n@@ -1,2 +1,2 @@\n-def greet():\n+def greet(name):\n     ..."
+}
+```
+
+- `text` là unified diff, 3 dòng ngữ cảnh. File mới thì so với `/dev/null`, mọi dòng là dòng thêm.
+- `added`/`removed` đếm trên toàn bộ diff. Diff dài hơn 400 dòng hoặc 40.000 ký tự bị cắt: `truncated` là `true`, `omitted_lines` là số dòng diff không hiện. Toàn bộ nội dung mới vẫn ở `payload.content`.
+- `unchanged` là `true` khi nội dung mới giống hệt file hiện tại.
+- `note` giải thích khi diff không hiện được nội dung cũ: file secret (nội dung cũ không bao giờ được đưa vào payload), file lớn hơn 2 MB, file nhị phân, file không phải UTF-8, hoặc đổi xuống dòng CRLF sang LF.
+
+### Timing
+
+`timing` có dạng:
+
+```json
+{
+  "agents": {
+    "developer": {
+      "model_ms": 8200, "model_calls": 3, "retry_wait_ms": 2000,
+      "tool_ms": 3100, "tool_calls": 2, "approval_wait_ms": 41000,
+      "active_ms": 11300, "step_ms": 52600
+    }
+  },
+  "total": {"model_ms": 15400, "model_calls": 9, "retry_wait_ms": 2000, "tool_ms": 3100, "tool_calls": 2, "approval_wait_ms": 41000, "active_ms": 18500},
+  "slowest": [
+    {"kind": "model", "agent_id": "developer", "turn": 1, "duration_ms": 5100, "attempts": 2, "first_data_ms": 900, "event_id": 41, "at": "2026-12-23T10:00:05+00:00"},
+    {"kind": "tool", "agent_id": "developer", "tool": "run_command", "turn": 1, "duration_ms": 3000, "error": false, "event_id": 47, "at": "2026-12-23T10:00:48+00:00"}
+  ]
+}
+```
+
+- Mọi thời gian tính bằng mili giây, đo bằng đồng hồ monotonic.
+- `model_ms` gồm cả các lần thử lại và thời gian chờ giữa chúng (`retry_wait_ms`). `first_data_ms` là thời gian từ lúc gửi lần thử cuối tới khi nhận dữ liệu đầu tiên, chỉ có khi provider báo dữ liệu đang tới (streaming).
+- `tool_ms` không gồm thời gian chờ người duyệt; thời gian đó nằm ở `approval_wait_ms`. `active_ms` = `model_ms` + `tool_ms`.
+- `step_ms` là thời gian thực của lần chạy cuối của bước, từ `AGENT_STARTED` tới `AGENT_FINISHED`, gồm cả chờ duyệt; `null` khi bước chưa xong.
+- `slowest` có tối đa 10 lần gọi, lâu nhất trước.
+- Tổng được tính từ event `MODEL_CALL_FINISHED`, `TOOL_CALL_FINISHED` và `TOOL_CALL_ERROR`, nên vẫn còn sau khi restart và tính cả thời gian đã chạy trước một lần Resume. Lần gọi được dùng lại từ nhật ký bước không tạo event mới, nên không bị tính hai lần.
 
 ### Activity
 
@@ -375,10 +428,11 @@ http://127.0.0.1:8765/docs/architecture.md
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
 | `AGENT_STARTED` | Agent bắt đầu stage |
-| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent |
+| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls` |
+| `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage` |
 | `TOOL_CALL_STARTED` | Agent gọi tool |
-| `TOOL_CALL_FINISHED` | Tool chạy xong |
-| `TOOL_CALL_ERROR` | Tool lỗi |
+| `TOOL_CALL_FINISHED` | Tool chạy xong. `data.duration_ms` (không gồm chờ duyệt), `data.approval_wait_ms` (`null` nếu tool không cần duyệt), `data.turn` |
+| `TOOL_CALL_ERROR` | Tool lỗi. Cùng các trường thời gian như `TOOL_CALL_FINISHED` |
 | `APPROVAL_REQUESTED` | Chờ người dùng phê duyệt |
 | `APPROVAL_DECIDED` | Đã approve/reject |
 | `APPROVAL_TIMEOUT` | Approval hết thời gian chờ |

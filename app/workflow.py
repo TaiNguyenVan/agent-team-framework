@@ -16,6 +16,7 @@ from .snapshots import SnapshotError, WorkspaceSnapshots
 from .store import Store
 from .sandbox import DockerSandbox, RunSandbox, database_label
 from .tools import ToolError, ToolExecutor, find_secret_paths, is_valid_git_target
+from . import timing
 from . import usage as token_usage
 from .workflows import (
     DEFAULT_WORKFLOW,
@@ -94,6 +95,11 @@ def _iso(timestamp: float) -> str:
 
 
 _ACTIVITY_SUPPORT: dict[type, bool] = {}
+
+
+def _ms(seconds: float) -> int:
+    """A duration in whole milliseconds (never negative)."""
+    return max(int(round(seconds * 1000)), 0)
 
 
 def _accepts_on_activity(provider) -> bool:
@@ -425,6 +431,7 @@ class WorkflowManager:
             statuses = self._initial_statuses(definition, done)
         run["agent_status"] = statuses
         run["token_usage"] = self.get_token_usage(run_id, run["events"])
+        run["timing"] = timing.summarize(run["events"])
         run["checkpoints"] = [
             {"step_index": cp["step_index"], "agent_id": cp["agent_id"], "created_at": cp["created_at"]}
             for cp in checkpoints
@@ -822,26 +829,36 @@ class WorkflowManager:
         agent_id: str,
         messages: list[dict[str, Any]],
         tool_schemas: list[dict] | None,
+        stats: dict[str, Any] | None = None,
     ):
         """One model call, retried with backoff when the error is temporary.
 
         Each retry is recorded as a MODEL_CALL_RETRY event. Cancelling the
-        run during the wait stops it at once.
+        run during the wait stops it at once. ``stats``, if given, gets
+        ``attempts``, ``retry_wait_ms`` and, when the provider reports data
+        as it arrives, ``first_data_ms`` (from the start of the last attempt
+        to its first data) and ``streaming``.
         """
+        stats = stats if stats is not None else {}
+        stats.update(attempts=0, retry_wait_ms=0)
         attempts = self.settings.max_retries + 1
         for attempt in range(1, attempts + 1):
             if self._is_cancelled(run_id):
                 raise InterruptedError("Run cancelled by user")
             self._set_activity(run_id, agent_id, "model", attempt=attempt, received_chars=0)
+            stats["attempts"] = attempt
+            stats.pop("first_data_ms", None)
+            attempt_started = time.monotonic()
+
+            def on_activity(chars: int, streaming: bool) -> None:
+                if chars > 0 and "first_data_ms" not in stats:
+                    stats["first_data_ms"] = _ms(time.monotonic() - attempt_started)
+                stats["streaming"] = streaming
+                self._touch_activity(run_id, agent_id, chars, streaming)
+
             try:
                 if _accepts_on_activity(self.provider):
-                    return self.provider.chat(
-                        messages,
-                        tools=tool_schemas,
-                        on_activity=lambda chars, streaming: self._touch_activity(
-                            run_id, agent_id, chars, streaming
-                        ),
-                    )
+                    return self.provider.chat(messages, tools=tool_schemas, on_activity=on_activity)
                 return self.provider.chat(messages, tools=tool_schemas)
             except ProviderError as exc:
                 if not exc.retryable or attempt >= attempts:
@@ -884,10 +901,12 @@ class WorkflowManager:
                 )
                 with self._lock:
                     flag = self._cancel_flags.get(run_id)
+                wait_started = time.monotonic()
                 if flag is not None and flag.wait(delay):
                     raise InterruptedError("Run cancelled by user") from exc
                 if flag is None:
                     time.sleep(delay)
+                stats["retry_wait_ms"] += _ms(time.monotonic() - wait_started)
         raise AssertionError("unreachable")
 
     def _open_journal(
@@ -1006,9 +1025,16 @@ class WorkflowManager:
                 return preset
             if approval_plan.get("note"):
                 payload = {**payload, "resume_note": approval_plan["note"]}
-            decision = self._request_approval(
-                run_id, aid, action, payload, journal=approval_plan.get("journal")
-            )
+            asked = time.monotonic()
+            try:
+                decision = self._request_approval(
+                    run_id, aid, action, payload, journal=approval_plan.get("journal")
+                )
+            finally:
+                # Time spent waiting for the user is not the tool's time.
+                approval_plan["wait_seconds"] = (
+                    approval_plan.get("wait_seconds", 0.0) + time.monotonic() - asked
+                )
             if not decision and self._is_cancelled(run_id):
                 # Not the user's answer: leave the call unrecorded so a resume asks again.
                 raise InterruptedError("Run cancelled by user")
@@ -1030,6 +1056,8 @@ class WorkflowManager:
 
         final_content = ""
         agent_usage = token_usage.empty_usage()
+        step_started = time.monotonic()
+        step_timing = timing.empty_timing()
         for turn in range(self.settings.max_tool_steps + 1):
             if self._is_cancelled(run_id):
                 raise InterruptedError("Run cancelled by user")
@@ -1039,8 +1067,12 @@ class WorkflowManager:
                     content=recorded.get("content") or "", tool_calls=recorded.get("tool_calls")
                 )
                 call_usage = recorded.get("usage") or token_usage.empty_usage()
+                step_timing["replayed_model_calls"] += 1
             else:
-                result = self._chat(run_id, agent_id, messages, tool_schemas)
+                stats: dict[str, Any] = {}
+                call_started = time.monotonic()
+                result = self._chat(run_id, agent_id, messages, tool_schemas, stats=stats)
+                duration_ms = _ms(time.monotonic() - call_started)
                 call_usage = getattr(result, "usage", None) or token_usage.estimate_call_usage(
                     messages, tool_schemas, result.content, result.tool_calls
                 )
@@ -1051,7 +1083,25 @@ class WorkflowManager:
                         "content": result.content or "",
                         "tool_calls": result.tool_calls,
                         "usage": call_usage,
+                        "duration_ms": duration_ms,
                     },
+                )
+                call_timing = {
+                    "turn": turn,
+                    "duration_ms": duration_ms,
+                    "attempts": stats.get("attempts", 1),
+                    "retry_wait_ms": stats.get("retry_wait_ms", 0),
+                    "first_data_ms": stats.get("first_data_ms"),
+                    "streaming": stats.get("streaming"),
+                    "tool_calls": len(result.tool_calls or []),
+                }
+                timing.add_model_call(step_timing, call_timing)
+                self.store.add_event(
+                    run_id,
+                    "MODEL_CALL_FINISHED",
+                    f"{agent_id}: model call {turn + 1} took {duration_ms / 1000:.1f}s",
+                    agent_id=agent_id,
+                    data={**call_timing, "usage": call_usage},
                 )
             agent_usage = self._record_usage(run_id, agent_id, call_usage)
             self._check_token_limit(run_id, agent_id)
@@ -1084,6 +1134,7 @@ class WorkflowManager:
                     if known.get("approval_id"):
                         with self._lock:
                             self._step_approvals.setdefault(run_id, []).append(known["approval_id"])
+                    step_timing["replayed_tool_calls"] += 1
                     self.store.add_event(
                         run_id,
                         "TOOL_CALL_REPLAYED",
@@ -1123,6 +1174,7 @@ class WorkflowManager:
                     data={"tool": tool_name, "arguments": arguments},
                 )
                 self._set_activity(run_id, agent_id, "tool", tool=tool_name)
+                tool_started = time.monotonic()
                 try:
                     # Only tools granted to this step may run, whatever the
                     # model asks for; read-only workflows depend on this.
@@ -1135,17 +1187,23 @@ class WorkflowManager:
                 except Exception as exc:
                     tool_output = f"Tool error: {exc}"
                     event_type = "TOOL_CALL_ERROR"
+                waited = approval_plan.get("wait_seconds")
+                tool_timing = {
+                    "duration_ms": _ms(time.monotonic() - tool_started - (waited or 0.0)),
+                    "approval_wait_ms": _ms(waited) if waited is not None else None,
+                }
+                timing.add_tool_call(step_timing, tool_timing)
                 journal(
                     "tool_result",
                     {"turn": turn, "index": index, "tool": tool_name, "output": tool_output,
-                     "event_type": event_type},
+                     "event_type": event_type, **tool_timing},
                 )
                 self.store.add_event(
                     run_id,
                     event_type,
-                    f"{tool_name} finished",
+                    f"{tool_name} finished in {tool_timing['duration_ms'] / 1000:.1f}s",
                     agent_id=agent_id,
-                    data={"tool": tool_name, "output": tool_output[:4000]},
+                    data={"tool": tool_name, "turn": turn, "output": tool_output[:4000], **tool_timing},
                 )
                 messages.append(
                     {
@@ -1164,6 +1222,10 @@ class WorkflowManager:
             "AGENT_FINISHED",
             f"{agent.name} finished",
             agent_id=agent_id,
-            data={"output": final_content, "usage": agent_usage},
+            data={
+                "output": final_content,
+                "usage": agent_usage,
+                "timing": {**step_timing, "wall_ms": _ms(time.monotonic() - step_started)},
+            },
         )
         return final_content, agent_usage
