@@ -136,12 +136,16 @@ class MockProvider:
                 )
             )
 
+        user = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+        # A test or QA step of a fix loop is asked for a verdict; the mock passes.
+        verdict = "\n\nVERDICT: PASS" if "# Verdict\n" in user else ""
         return ChatResult(
             content=(
                 f"## {agent_id} output (mock)\n\n"
                 "- Completed this stage in mock mode.\n"
                 "- Replace mock mode with the company endpoint for real model output.\n"
                 "- Handoff is ready for the next agent."
+                + verdict
             )
         )
 

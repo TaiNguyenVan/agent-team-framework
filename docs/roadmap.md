@@ -58,6 +58,7 @@ Mục tiêu: dùng cùng team ở nhà với Claude API key.
 
 - Workflow profile do người dùng chọn: `feature`, `bugfix`, `code-review`.
 - Code review chỉ đọc, đọc diff git rồi mở rộng ra caller, tính năng liên quan, test và kiến trúc.
+- Vòng lặp Developer sửa lỗi khi test/QA báo `VERDICT: FAIL`, tối đa `AGENT_MAX_FIX_ATTEMPTS` lần (workflow `feature` và `bugfix`).
 
 Còn lại:
 
@@ -65,7 +66,6 @@ Còn lại:
 
 - Chạy song song Researcher/Analyzer/Investigator.
 - Chạy song song Unit/Integration/System Test khi độc lập.
-- Vòng lặp Developer sửa lỗi sau test/QA fail, có giới hạn.
 - PO hỏi lại khi yêu cầu mơ hồ.
 - Handoff có JSON schema.
 - Memory theo project.

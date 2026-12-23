@@ -49,7 +49,13 @@ class Settings:
     workspace: Path = Path("workspace-demo")
     database: Path = Path("data/agent-team.db")
     approval_timeout_seconds: int = 3600
+    # Tool rounds per step. The model call after the last round gets no
+    # tools to run, so its answer always sees every tool result.
     max_tool_steps: int = 8
+    # How many times a run goes back to the Developer when a test or QA step
+    # reports VERDICT: FAIL (workflows with a fix loop). 0: a FAIL ends the
+    # run as failed at once.
+    max_fix_attempts: int = 3
     # With streaming: seconds with no data at all from the endpoint before a
     # call counts as timed out. Without streaming the whole answer must
     # arrive within it.
@@ -123,7 +129,8 @@ class Settings:
             workspace=Path(os.getenv("AGENT_WORKSPACE", "workspace-demo")),
             database=Path(os.getenv("AGENT_DB", "data/agent-team.db")),
             approval_timeout_seconds=int(os.getenv("AGENT_APPROVAL_TIMEOUT", "3600")),
-            max_tool_steps=int(os.getenv("AGENT_MAX_TOOL_STEPS", "8")),
+            max_tool_steps=max(int(os.getenv("AGENT_MAX_TOOL_STEPS", "8")), 0),
+            max_fix_attempts=max(int(os.getenv("AGENT_MAX_FIX_ATTEMPTS", "3")), 0),
             request_timeout_seconds=int(os.getenv("AGENT_REQUEST_TIMEOUT", "180")),
             max_run_tokens=max(int(os.getenv("AGENT_MAX_RUN_TOKENS", "0")), 0),
             stream=_env_bool("AGENT_STREAM", True),
@@ -175,6 +182,8 @@ class Settings:
             "api_key_configured": bool(self.api_key),
             "workspace": str(self.workspace),
             "max_run_tokens": self.max_run_tokens,
+            "max_tool_steps": self.max_tool_steps,
+            "max_fix_attempts": self.max_fix_attempts,
             "stream": self.stream,
             "request_timeout_seconds": self.request_timeout_seconds,
             "max_retries": self.max_retries,

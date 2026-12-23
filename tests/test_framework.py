@@ -212,6 +212,19 @@ class WorkflowRegistryTests(unittest.TestCase):
                 for tool in step.tools or ():
                     self.assertIn(tool, TOOL_SCHEMAS, workflow.id)
 
+    def test_fix_loops_point_at_steps_of_their_workflow(self):
+        for workflow in WORKFLOWS.values():
+            loop = workflow.fix_loop
+            if loop is None:
+                continue
+            fixer = workflow.fixer_index()
+            self.assertIsNotNone(fixer, workflow.id)
+            for gate in loop.gates:
+                self.assertIn(gate, workflow.agent_ids, workflow.id)
+                self.assertGreater(workflow.agent_ids.index(gate), fixer, workflow.id)
+        self.assertIsNone(WORKFLOWS["code-review"].fix_loop)
+        self.assertEqual(WORKFLOWS["bugfix"].fix_loop.gates, ("unit-test", "qa"))
+
     def test_feature_runs_whole_team(self):
         self.assertEqual(len(WORKFLOWS["feature"].steps), len(AGENT_BY_ID))
 
@@ -2663,3 +2676,328 @@ class WorkflowTimingTests(CrashTestCase):
             durations = [e["data"]["duration_ms"] for e in manager.store.list_events(run_id)
                          if e["type"] == "MODEL_CALL_FINISHED" and e["agent_id"] == "developer"]
             self.assertEqual(len(durations), 3)
+
+
+class VerdictTests(unittest.TestCase):
+    def test_verdict_lines(self):
+        from app.verdicts import parse_verdict
+
+        self.assertEqual(parse_verdict("All good.\n\nVERDICT: PASS"), "pass")
+        self.assertEqual(parse_verdict("2 failed\n\n**VERDICT: FAIL**"), "fail")
+        self.assertEqual(parse_verdict("verdict: fail"), "fail")
+        self.assertEqual(parse_verdict("`VERDICT`: `PASS`"), "pass")
+        # The last verdict wins, e.g. after quoting an earlier report.
+        self.assertEqual(parse_verdict("Earlier: VERDICT: FAIL\nNow fixed.\nVERDICT: PASS"), "pass")
+
+    def test_go_no_go_without_a_verdict_line(self):
+        from app.verdicts import parse_verdict
+
+        self.assertEqual(parse_verdict("Defects: none\n\nNO-GO"), "fail")
+        self.assertEqual(parse_verdict("Recommendation: **NO GO**"), "fail")
+        self.assertEqual(parse_verdict("Recommendation: GO WITH RISKS"), "pass")
+        self.assertEqual(parse_verdict("Recommendation: GO"), "pass")
+        # A VERDICT line beats GO words.
+        self.assertEqual(parse_verdict("GO\nVERDICT: FAIL"), "fail")
+
+    def test_no_verdict(self):
+        from app.verdicts import parse_verdict
+
+        self.assertIsNone(parse_verdict(""))
+        self.assertIsNone(parse_verdict(None))
+        self.assertIsNone(parse_verdict("We should go ahead and test it.\nGood to go."))
+        # GO words only count near the end of the answer.
+        self.assertIsNone(parse_verdict("NO-GO\n" + "\n".join(f"line {i}" for i in range(8))))
+
+
+class FixLoopTeam:
+    """Mock team whose gates answer FAIL a set number of times.
+
+    ``fails`` maps an agent to how many of its steps answer VERDICT: FAIL
+    before it passes. Every user prompt is kept per agent.
+    """
+
+    def __init__(self, fails=None):
+        from app.provider import MockProvider
+
+        self.mock = MockProvider()
+        self.fails = dict(fails or {})
+        self.prompts: dict[str, list[str]] = {}
+
+    def chat(self, messages, tools=None, on_activity=None):
+        from app.provider import ChatResult
+
+        agent = agent_of(messages)
+        first_call = not any(m.get("role") == "assistant" for m in messages)
+        if first_call:
+            self.prompts.setdefault(agent, []).append(messages[1]["content"])
+        if agent == "developer":
+            return ChatResult(content=f"## Developer handoff\n\nChange {len(self.prompts[agent])}.")
+        if first_call and self.fails.get(agent, 0) > 0:
+            self.fails[agent] -= 1
+            return ChatResult(
+                content=f"## {agent}\n\ntest_greet failed: expected 'hi Ann', got 'hi'.\n\nVERDICT: FAIL"
+            )
+        return self.mock.chat(messages, tools, on_activity)
+
+
+class FixLoopTests(CrashTestCase):
+    def _run(self, settings, provider, workflow="bugfix"):
+        manager = WorkflowManager(settings)
+        manager.provider = provider
+        run = manager.create_run("Fix greet", workflow=workflow)
+        return manager, wait_for_run(manager, run["id"])
+
+    def test_failed_test_sends_the_work_back_to_the_developer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = FixLoopTeam({"unit-test": 1})
+            manager, detail = self._run(self._settings(Path(tmp)), team)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+
+            attempts = [e for e in detail["events"] if e["type"] == "FIX_ATTEMPT_STARTED"]
+            self.assertEqual(len(attempts), 1)
+            data = attempts[0]["data"]
+            self.assertEqual((data["attempt"], data["max_attempts"]), (1, 3))
+            self.assertEqual((data["failed_agent"], data["from_step"]), ("unit-test", 2))
+
+            # The developer got the failure report and its own earlier handoff.
+            self.assertEqual(len(team.prompts["developer"]), 2)
+            self.assertNotIn("# Fix attempt", team.prompts["developer"][0])
+            fix_prompt = team.prompts["developer"][1]
+            self.assertIn("# Fix attempt 1 of 3", fix_prompt)
+            self.assertIn("expected 'hi Ann', got 'hi'", fix_prompt)
+            self.assertIn("Change 1.", fix_prompt)
+            # Earlier outputs of the rerun steps are not passed on as if current.
+            self.assertNotIn("## Output from unit-test", fix_prompt)
+            # The gate ran again after the fix and was told so.
+            self.assertEqual(len(team.prompts["unit-test"]), 2)
+            self.assertIn("# Verdict", team.prompts["unit-test"][0])
+            self.assertIn("# Fix attempt 1 of 3", team.prompts["unit-test"][1])
+            self.assertEqual(len(team.prompts["qa"]), 1)
+            self.assertNotIn("# Verdict", team.prompts["investigator"][0])
+
+            started = [e["data"]["fix_attempt"] for e in detail["events"]
+                       if e["type"] == "AGENT_STARTED" and e["agent_id"] == "developer"]
+            self.assertEqual(started, [0, 1])
+            self.assertEqual([cp["step_index"] for cp in detail["checkpoints"]], [0, 1, 2, 3, 4])
+            self.assertIn("Change 2.", manager.store.list_checkpoints(detail["id"])[2]["output"])
+
+            loop = detail["fix_loop"]
+            self.assertEqual(loop["fixer"], "developer")
+            self.assertEqual([a["attempt"] for a in loop["attempts"]], [1])
+            self.assertEqual(loop["verdicts"]["unit-test"], {**loop["verdicts"]["unit-test"],
+                                                             "verdict": "pass", "fix_attempt": 1})
+            self.assertEqual(loop["verdicts"]["qa"]["verdict"], "pass")
+            self.assertFalse(loop["failed"])
+            # Token usage and timing cover both developer attempts.
+            self.assertEqual(detail["token_usage"]["agents"]["developer"]["model_calls"], 2)
+            self.assertEqual(detail["timing"]["agents"]["developer"]["model_calls"], 2)
+
+    def test_qa_no_go_also_sends_the_work_back(self):
+        from app.provider import ChatResult
+
+        class NoGoOnce(FixLoopTeam):
+            def chat(self, messages, tools=None, on_activity=None):
+                if agent_of(messages) == "qa" and len(self.prompts.get("qa", [])) == 0:
+                    self.prompts["qa"] = [messages[1]["content"]]
+                    return ChatResult(content="Regression test is missing.\n\nNO-GO")
+                return super().chat(messages, tools, on_activity)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            team = NoGoOnce()
+            _, detail = self._run(self._settings(Path(tmp)), team)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(len(detail["fix_loop"]["attempts"]), 1)
+            self.assertEqual(detail["fix_loop"]["attempts"][0]["failed_agent"], "qa")
+            # unit-test sits between developer and qa, so it checks again.
+            self.assertEqual(len(team.prompts["unit-test"]), 2)
+            self.assertEqual(len(team.prompts["developer"]), 2)
+
+    def test_run_fails_when_the_fix_attempts_run_out(self):
+        from app.workflow import RunNotResumable
+
+        with tempfile.TemporaryDirectory() as tmp:
+            team = FixLoopTeam({"unit-test": 99})
+            manager, detail = self._run(self._settings(Path(tmp), max_fix_attempts=2), team)
+            self.assertEqual(detail["status"], "failed")
+            self.assertIn("after 2 fix attempts", detail["error"])
+            self.assertIn("VERDICT: FAIL", detail["result"])
+            self.assertEqual(len(team.prompts["developer"]), 3)
+            self.assertNotIn("qa", team.prompts)
+            error = [e for e in detail["events"] if e["type"] == "RUN_ERROR"][-1]
+            self.assertEqual(error["data"]["reason"], "verification_failed")
+            self.assertEqual((error["data"]["fix_attempts"], error["data"]["failed_agent"]), (2, "unit-test"))
+            self.assertTrue(detail["fix_loop"]["failed"])
+            self.assertEqual(len(detail["fix_loop"]["attempts"]), 2)
+            self.assertFalse(detail["resumable"])
+            with self.assertRaises(RunNotResumable):
+                manager.resume_run(detail["id"])
+
+    def test_zero_fix_attempts_fails_at_the_first_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = FixLoopTeam({"unit-test": 1})
+            _, detail = self._run(self._settings(Path(tmp), max_fix_attempts=0), team)
+            self.assertEqual(detail["status"], "failed")
+            self.assertIn("fix attempts are off", detail["error"])
+            self.assertEqual(len(team.prompts["developer"]), 1)
+            self.assertEqual(detail["fix_loop"]["attempts"], [])
+
+    def test_answers_without_a_verdict_pass_and_review_has_no_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Plain mock answers carry no verdict for non-gates and PASS for gates.
+            _, detail = self._run(self._settings(Path(tmp)), FixLoopTeam())
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["fix_loop"]["attempts"], [])
+            finished = {e["agent_id"]: e["data"]["verdict"] for e in detail["events"]
+                        if e["type"] == "AGENT_FINISHED"}
+            self.assertEqual(finished, {"investigator": None, "analyzer": None, "developer": None,
+                                        "unit-test": "pass", "qa": "pass"})
+
+    def test_fix_attempts_setting_is_read_from_environment(self):
+        with mock.patch.dict(os.environ, {"AGENT_MAX_FIX_ATTEMPTS": "5"}):
+            self.assertEqual(Settings.from_env().max_fix_attempts, 5)
+        with mock.patch.dict(os.environ, {"AGENT_MAX_FIX_ATTEMPTS": "-1"}):
+            self.assertEqual(Settings.from_env().max_fix_attempts, 0)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_MAX_FIX_ATTEMPTS", None)
+            self.assertEqual(Settings.from_env().max_fix_attempts, 3)
+
+    def test_crash_during_a_fix_attempt_resumes_inside_it(self):
+        from app.provider import ChatResult
+
+        class CrashingFixer(FixLoopTeam):
+            """In the fix attempt the developer writes a file, then crashes once."""
+
+            def __init__(self, fails=None, crash=True):
+                super().__init__(fails)
+                self.crash = crash
+
+            def chat(self, messages, tools=None, on_activity=None):
+                agent = agent_of(messages)
+                if agent == "developer" and "# Fix attempt 1" in messages[1]["content"]:
+                    turn = sum(1 for m in messages if m.get("role") == "assistant")
+                    if turn == 0:
+                        return ChatResult(content="Fixing.", tool_calls=[
+                            tool_call("f1", "write_file", {"path": "greet.py", "content": "fixed\n"})])
+                    if self.crash:
+                        self.crash = False
+                        raise SimulatedCrash()
+                    return ChatResult(content="## Developer handoff\n\nFixed greet.")
+                return super().chat(messages, tools, on_activity)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            run_id = self._run_until_crash(settings, CrashingFixer({"unit-test": 1}))
+            manager = self._restart(settings, CrashingFixer(crash=False))
+            before = manager.get_run_detail(run_id)
+            self.assertTrue(before["resumable"])
+            self.assertEqual(before["resume_from"], "developer")
+            self.assertEqual(len(before["fix_loop"]["attempts"]), 1)
+            manager.resume_run(run_id)
+            detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            types = [e["type"] for e in detail["events"]]
+            # Same prompt after the restart, so the journal is replayed, and
+            # the resume did not count a new attempt.
+            self.assertNotIn("STEP_JOURNAL_DISCARDED", types)
+            self.assertIn("STEP_REPLAY", types)
+            self.assertEqual(types.count("FIX_ATTEMPT_STARTED"), 1)
+            self.assertEqual((Path(tmp) / "workspace" / "greet.py").read_text(), "fixed\n")
+            # First attempt (1 call), the fix attempt's recorded call and the new one.
+            self.assertEqual(detail["token_usage"]["agents"]["developer"]["model_calls"], 3)
+            output = manager.store.list_checkpoints(run_id)[2]["output"]
+            self.assertIn("Fixed greet.", output)
+
+    @unittest.skipUnless(HAS_GIT, "git is not installed")
+    def test_restore_point_of_the_fixer_is_the_failed_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_git_repo(root / "workspace")
+            _, detail = self._run(self._settings(root), FixLoopTeam({"unit-test": 1}))
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            points = {snap["step_index"]: snap["agent_id"] for snap in detail["snapshots"]}
+            # The snapshot before the developer's step now marks the failed check.
+            self.assertEqual(points[1], "unit-test")
+            self.assertEqual(points[2], "developer")
+            self.assertEqual(sorted(points), [-1, 0, 1, 2, 3, 4])
+
+
+class LastToolRoundTests(CrashTestCase):
+    def _team(self, answer_last=False):
+        from app.provider import ChatResult, MockProvider
+
+        class Team:
+            def __init__(self):
+                self.mock = MockProvider()
+                self.requests = []
+
+            def chat(self, messages, tools=None, on_activity=None):
+                if agent_of(messages) != "developer":
+                    return self.mock.chat(messages, tools, on_activity)
+                self.requests.append([dict(m) for m in messages])
+                turn = sum(1 for m in messages if m.get("role") == "assistant")
+                told = messages[-1]["role"] == "user" and "Do not call any more tools" in messages[-1]["content"]
+                if answer_last and told:
+                    return ChatResult(content="## Developer handoff\n\nDone after reading.")
+                return ChatResult(content=f"Let me look at more files ({turn}).", tool_calls=[
+                    tool_call(f"t{turn}", "list_files", {"path": "."})])
+
+        return Team()
+
+    def test_last_call_sees_every_tool_result_and_runs_no_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), max_tool_steps=2)
+            team = self._team(answer_last=True)
+            manager = WorkflowManager(settings)
+            manager.provider = team
+            run = manager.create_run("Fix greet", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(len(team.requests), 3)
+            last = team.requests[-1]
+            self.assertEqual(last[-1]["role"], "user")
+            self.assertIn("all the tool rounds this stage allows (2)", last[-1]["content"])
+            # The result of the second tool round reached the last call.
+            self.assertEqual(last[-2]["role"], "tool")
+            self.assertEqual(last[-2]["tool_call_id"], "t1")
+            ran = [e for e in detail["events"]
+                   if e["type"] == "TOOL_CALL_FINISHED" and e["agent_id"] == "developer"]
+            self.assertEqual(len(ran), 2)
+            self.assertNotIn("TOOL_CALLS_SKIPPED", [e["type"] for e in detail["events"]])
+            output = manager.store.list_checkpoints(run["id"])[2]["output"]
+            self.assertEqual(output, "## Developer handoff\n\nDone after reading.")
+
+    def test_tool_call_on_the_last_call_is_not_run_and_is_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), max_tool_steps=2)
+            team = self._team(answer_last=False)
+            manager = WorkflowManager(settings)
+            manager.provider = team
+            run = manager.create_run("Fix greet", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(len(team.requests), 3)
+            ran = [e for e in detail["events"]
+                   if e["type"] == "TOOL_CALL_FINISHED" and e["agent_id"] == "developer"]
+            self.assertEqual(len(ran), 2)
+            skipped = [e for e in detail["events"] if e["type"] == "TOOL_CALLS_SKIPPED"]
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(skipped[0]["data"]["tools"], ["list_files"])
+            output = manager.store.list_checkpoints(run["id"])[2]["output"]
+            self.assertTrue(output.startswith("Let me look at more files (2)."))
+            self.assertIn("reached its tool limit (AGENT_MAX_TOOL_STEPS=2)", output)
+            finished = next(e for e in detail["events"]
+                            if e["type"] == "AGENT_FINISHED" and e["agent_id"] == "developer")
+            self.assertEqual(finished["data"]["tool_calls_skipped"], 1)
+
+    def test_zero_tool_rounds_runs_no_tool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), max_tool_steps=0)
+            team = self._team(answer_last=False)
+            manager = WorkflowManager(settings)
+            manager.provider = team
+            run = manager.create_run("Fix greet", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(len(team.requests), 1)
+            self.assertFalse([e for e in detail["events"] if e["type"] == "TOOL_CALL_STARTED"])
+            self.assertEqual(detail["approvals"], [])
