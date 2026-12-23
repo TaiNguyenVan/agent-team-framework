@@ -1558,6 +1558,7 @@ class WorkflowManager:
             mcp=self.mcp,
             mcp_tools={t.name: t for t in mcp_tools},
             sandbox_require=self.settings.sandbox == "docker" and self.settings.sandbox_require,
+            read_only=workflow.read_only,
         )
         tool_schemas = executor.schemas_for(tools) if tools else None
         replay = self._open_journal(run_id, step_index, agent_id, _fingerprint(messages, tools))

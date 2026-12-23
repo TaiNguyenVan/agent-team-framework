@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `analysis` workflow: a read-only analysis of a bug or behavior that reports evidence, ranked root-cause hypotheses and fix ideas, without fixing anything.
+- `brainstorming` workflow: read-only planning help with feature ideas, technology and architecture options, side effects, risks and a phased plan.
+- Read-only workflows refuse every tool that needs approval in `ToolExecutor` too, before asking.
+- The run's result as a Markdown report: on the dashboard and at `GET /api/runs/{id}/report`.
+
 ### Fixed
 
 - `eval --record` now uses `AGENT_MODELS`: agents routed to another model are recorded with that model, not the default one.

@@ -8,6 +8,8 @@ from .tools import APPROVAL_REQUIRED
 READ_TOOLS: tuple[str, ...] = ("list_files", "read_file", "search_text")
 GIT_TOOLS: tuple[str, ...] = ("git_diff", "git_log", "git_show")
 REVIEW_TOOLS: tuple[str, ...] = READ_TOOLS + GIT_TOOLS
+# History helps a plan; git_diff needs a target, which brainstorming has none of.
+BRAINSTORM_TOOLS: tuple[str, ...] = READ_TOOLS + ("git_log", "git_show")
 
 
 @dataclass(frozen=True)
@@ -248,8 +250,146 @@ CODE_REVIEW = WorkflowDefinition(
     ),
 )
 
+# Both workflows below only look and think: read_only strips every tool with
+# side effects from every step, and ToolExecutor(read_only=True) refuses them
+# again, so nothing in the workspace can change whatever the model asks for.
+NO_CHANGES = (
+    "This workflow is read-only: you cannot and must not change files or run commands. "
+    "Describe changes in words or short sketches; never claim anything was changed or tested."
+)
+
+# Read the code around a problem, collect evidence, then explain it. The
+# report gives root-cause hypotheses and fix ideas; nobody applies a fix.
+ANALYSIS = WorkflowDefinition(
+    id="analysis",
+    name="Analysis",
+    description=(
+        "Read-only analysis of a bug, failure or behavior: evidence, ranked root-cause "
+        "hypotheses and fix ideas. Nothing is fixed or changed."
+    ),
+    result_agent="tech-lead",
+    read_only=True,
+    steps=(
+        WorkflowStep(
+            "analyzer",
+            "Scope the problem",
+            "Restate the reported symptom and what the expected behavior is. Find the code, config, "
+            "tests and docs involved: entry points, data flow and the functions on the failing path. "
+            "Cite files and lines. Do not guess causes yet. " + NO_CHANGES,
+            REVIEW_TOOLS,
+        ),
+        WorkflowStep(
+            "researcher",
+            "Collect evidence",
+            "Gather facts that bear on the problem: recent history of the involved files (git_log, "
+            "git_show), tests that cover or miss the path, related features that share the code, "
+            "and documented assumptions. Separate verified facts (with file:line) from guesses. "
+            + NO_CHANGES,
+            REVIEW_TOOLS,
+        ),
+        WorkflowStep(
+            "investigator",
+            "Root-cause hypotheses",
+            "List the plausible root causes, most likely first. For each: the mechanism, evidence "
+            "for and against it (file:line), a confidence (high, medium, low), and the check that "
+            "would confirm or rule it out. " + NO_CHANGES,
+            REVIEW_TOOLS,
+        ),
+        WorkflowStep(
+            "architect",
+            "Fix ideas",
+            "For each likely root cause, propose one to three ways to fix it, from the smallest "
+            "change to the most thorough. For each idea: what would change (files, functions), "
+            "side effects on callers and related features, risks, and the test that would prove "
+            "it. Recommend one. " + NO_CHANGES,
+            REVIEW_TOOLS,
+        ),
+        WorkflowStep(
+            "tech-lead",
+            "Analysis report",
+            "Write the final analysis report from the earlier outputs. Drop claims without "
+            "evidence and duplicates. Use these headings: Summary (two or three sentences), "
+            "Symptom, Evidence, Root-cause hypotheses (ranked, with confidence and how to confirm), "
+            "Fix ideas (per cause, with side effects and the recommended one), Suggested next "
+            "steps, Open questions. No GO/NO-GO verdict. " + NO_CHANGES,
+            REVIEW_TOOLS,
+        ),
+    ),
+)
+
+# Help plan something new: frame it, explore it from three sides at once,
+# shape the architecture, then a plan. Nothing is built.
+BRAINSTORMING = WorkflowDefinition(
+    id="brainstorming",
+    name="Brainstorming",
+    description=(
+        "Read-only planning help for an idea or feature: feature ideas, technology and "
+        "architecture options, side effects and risks, and a phased plan. Nothing is built."
+    ),
+    result_agent="tech-lead",
+    read_only=True,
+    steps=(
+        WorkflowStep(
+            "po",
+            "Frame the idea",
+            "Restate the goal, who it is for and the value. Offer three to five feature ideas or "
+            "variants, from a small first version to bolder ones, with scope, non-goals and how "
+            "success would be measured. List open questions for the user. " + NO_CHANGES,
+            BRAINSTORM_TOOLS,
+        ),
+        # Three independent looks at the idea, at the same time.
+        WorkflowStep(
+            "researcher",
+            "Technology options",
+            "Propose technologies, libraries, patterns or services that fit the idea and this "
+            "codebase, with pros, cons and maturity. Say what the workspace already uses that could "
+            "be reused. Mark anything you could not verify in the workspace as unverified. "
+            + NO_CHANGES,
+            BRAINSTORM_TOOLS,
+            group="explore",
+        ),
+        WorkflowStep(
+            "analyzer",
+            "Impact on existing code",
+            "Find the modules, APIs, data and tests the idea would touch, and the side effects on "
+            "existing features and users, with file:line. Note migrations and compatibility "
+            "concerns. " + NO_CHANGES,
+            BRAINSTORM_TOOLS,
+            group="explore",
+        ),
+        WorkflowStep(
+            "investigator",
+            "Risks and side effects",
+            "List what could go wrong: security, privacy, performance, cost, reliability, "
+            "operations, edge cases and unknowns. For each, how likely and how bad, and a way to "
+            "reduce or test it early. " + NO_CHANGES,
+            BRAINSTORM_TOOLS,
+            group="explore",
+        ),
+        WorkflowStep(
+            "architect",
+            "Architecture options",
+            "Sketch two or three architectures for the idea (components, boundaries, data flow), "
+            "compare their trade-offs against the risks and impact found earlier, and recommend "
+            "one. " + NO_CHANGES,
+            BRAINSTORM_TOOLS,
+        ),
+        WorkflowStep(
+            "tech-lead",
+            "Brainstorming report",
+            "Write the final brainstorming report from the earlier outputs. Drop duplicates. Use "
+            "these headings: Summary (two or three sentences), Feature ideas, Technology options, "
+            "Architecture (options and the recommended one), Side effects and risks, Plan "
+            "(phases with a small first increment, and how each is tested), Open questions and "
+            "decisions for the user. " + NO_CHANGES,
+            BRAINSTORM_TOOLS,
+        ),
+    ),
+)
+
 WORKFLOWS: dict[str, WorkflowDefinition] = {
-    workflow.id: workflow for workflow in (FEATURE, BUGFIX, CODE_REVIEW)
+    workflow.id: workflow
+    for workflow in (FEATURE, BUGFIX, CODE_REVIEW, ANALYSIS, BRAINSTORMING)
 }
 DEFAULT_WORKFLOW = FEATURE.id
 

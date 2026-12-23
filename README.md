@@ -17,7 +17,7 @@ It is meant to run right away, to be easy to read, and to grow step by step. Eve
   - Developer + Researcher / Analyzer / Investigator
   - Tester + Unit Test / Integration Test / System Test
   - QA
-- Three workflows: `feature`, `bugfix` and `code-review` (read-only review of a git change such as `main...dev`)
+- Five workflows: `feature`, `bugfix`, `code-review` (read-only review of a git change such as `main...dev`), `analysis` (read-only root-cause analysis with fix ideas) and `brainstorming` (read-only planning: feature ideas, technology, architecture, side effects)
 - A minimal dashboard to start runs, follow each agent, read events and outputs, and approve tools
 - A local HTTP API with Server-Sent Events and an OpenAPI description
 - Mock mode, to run every workflow without calling a model
@@ -154,8 +154,12 @@ Every MCP tool waits for approval unless you list it under `read_only`. See [doc
 | `feature` (default) | The whole team, Product Owner to QA; Researcher, Analyzer and Investigator run at the same time, and so do the three test steps | QA's go/no-go |
 | `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Root cause, fix and regression test |
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Findings by severity and a review verdict |
+| `analysis` | Analyzer → Researcher → Investigator → Architect → Tech Lead | An analysis report: evidence, ranked root-cause hypotheses and fix ideas; nothing is fixed |
+| `brainstorming` | Product Owner → (Researcher, Analyzer, Investigator at the same time) → Architect → Tech Lead | A planning report: feature ideas, technology and architecture options, side effects and risks, a phased plan |
 
-`code-review` is read-only and needs a git `target` (such as `main...dev`) in a workspace that is the root of a git repository. Two runs that write never run at the same time on one workspace: the second waits (`queued`) until the first is done.
+`code-review`, `analysis` and `brainstorming` are read-only: their steps get no tool that writes files or runs commands, and a call to one is refused without asking you, whatever the model asks for. The result is a Markdown report, shown on the dashboard and downloadable from `GET /api/runs/{id}/report`.
+
+`code-review` needs a git `target` (such as `main...dev`) in a workspace that is the root of a git repository. Two runs that write never run at the same time on one workspace: the second waits (`queued`) until the first is done.
 
 ## Quality eval
 

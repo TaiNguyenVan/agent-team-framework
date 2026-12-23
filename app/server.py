@@ -13,6 +13,7 @@ from .agents import agent_tree
 from .config import Settings
 from .dashboard import DASHBOARD_HTML
 from .openapi import OPENAPI
+from .reports import report_filename, run_report
 from .sandbox import DockerSandbox
 from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
 from .workflows import workflow_list
@@ -77,11 +78,15 @@ def make_handler(manager: WorkflowManager, settings: Settings):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_text(self, text: str, content_type: str, status: int = 200) -> None:
+        def _send_text(
+            self, text: str, content_type: str, status: int = 200, headers: dict | None = None
+        ) -> None:
             body = text.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
+            for name, value in (headers or {}).items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
 
@@ -159,6 +164,21 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)", path):
                     run = manager.get_run_detail(match.group(1))
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/report", path):
+                    run = manager.store.get_run(match.group(1))
+                    report = run_report(run) if run else None
+                    if report is None:
+                        self._send_json(
+                            {"error": "run not found" if not run else "run has no result yet"}, 404
+                        )
+                    else:
+                        self._send_text(
+                            report,
+                            "text/markdown; charset=utf-8",
+                            headers={
+                                "Content-Disposition": f'inline; filename="{report_filename(run)}"'
+                            },
+                        )
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/events", path):
                     after_id = int((query.get("after_id") or ["0"])[0])
                     self._send_json(

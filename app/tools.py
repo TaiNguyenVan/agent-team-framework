@@ -307,6 +307,7 @@ class ToolExecutor:
         mcp=None,
         mcp_tools: dict | None = None,
         sandbox_require: bool = False,
+        read_only: bool = False,
     ):
         self.workspace = workspace.resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -321,6 +322,10 @@ class ToolExecutor:
         # AGENT_SANDBOX=docker with AGENT_SANDBOX_REQUIRE=1: nothing with side
         # effects may run outside the sandbox.
         self.sandbox_require = sandbox_require
+        # A read-only workflow (code-review, analysis, brainstorming): refuse
+        # every tool that needs approval, even one granted by mistake, before
+        # the user is asked. The step's tool grant already leaves them out.
+        self.read_only = read_only
 
     def schemas_for(self, names: tuple[str, ...]) -> list[dict]:
         return [
@@ -359,6 +364,11 @@ class ToolExecutor:
             raise ToolError(str(exc)) from exc
 
     def execute(self, agent_id: str, name: str, arguments: dict[str, Any]) -> str:
+        if self.read_only and (name in self.mcp_tools or name in TOOL_SCHEMAS) and self.needs_approval(name):
+            raise ToolError(
+                f"{name} is not allowed in a read-only workflow: nothing may be changed. "
+                "Describe the change in your answer instead."
+            )
         if name in self.mcp_tools:
             return self._execute_mcp(agent_id, name, arguments)
         if name not in TOOL_SCHEMAS:

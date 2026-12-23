@@ -56,7 +56,8 @@ Mục tiêu: dùng cùng team ở nhà với Claude API key.
 
 Đã có (làm sớm):
 
-- Workflow profile do người dùng chọn: `feature`, `bugfix`, `code-review`.
+- Workflow profile do người dùng chọn: `feature`, `bugfix`, `code-review`, `analysis`, `brainstorming`.
+- Workflow chỉ báo cáo, không sửa: `analysis` (nguyên nhân gốc, ý tưởng sửa) và `brainstorming` (ý tưởng, công nghệ, kiến trúc, side effect, kế hoạch).
 - Code review chỉ đọc, đọc diff git rồi mở rộng ra caller, tính năng liên quan, test và kiến trúc.
 - Vòng lặp Developer sửa lỗi khi test/QA báo `VERDICT: FAIL`, tối đa `AGENT_MAX_FIX_ATTEMPTS` lần (workflow `feature` và `bugfix`).
 

@@ -10,7 +10,7 @@
 - `write_file` không được ghi vào `.git/` (hook hoặc config có thể làm git chạy chương trình sau này, ngoài approval). Đường dẫn được kiểm tra trước khi hỏi duyệt, nên không bao giờ có approval cho một lần ghi sẽ bị từ chối.
 - Thẻ duyệt `write_file` hiện diff so với file hiện tại. Với file secret (`.env`, key...), nội dung cũ không được đưa vào diff hay lưu vào database, chỉ hiện nội dung mới.
 - Approval chỉ được quyết định một lần, và chỉ qua đúng run sở hữu nó.
-- Workflow `code-review` chỉ đọc: không có tool ghi file/chạy lệnh, và agent không chạy được tool không được cấp.
+- Workflow `code-review`, `analysis` và `brainstorming` chỉ đọc: không có tool ghi file/chạy lệnh, agent không chạy được tool không được cấp, và `ToolExecutor(read_only=True)` từ chối mọi tool cần approval trước khi hỏi.
 - Ghi file và chạy lệnh cần approval.
 - Tool file không đọc file secret và bỏ chúng khỏi kết quả liệt kê, tìm kiếm, `git_diff`, `git_show` (xem mục Secret trong workspace).
 - `run_command` không truyền cho lệnh các biến môi trường trông như secret, gồm API key của endpoint AI.

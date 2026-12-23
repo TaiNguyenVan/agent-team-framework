@@ -1,0 +1,40 @@
+"""The run's result as a Markdown report (``GET /api/runs/{id}/report``).
+
+The result is the final output of the workflow's ``result_agent``: for
+``analysis`` the analysis report, for ``brainstorming`` the plan. This adds
+a short header (workflow, task, run) so the file makes sense on its own.
+"""
+from __future__ import annotations
+
+import re
+
+from .workflows import WORKFLOWS
+
+
+def report_filename(run: dict) -> str:
+    workflow = re.sub(r"[^A-Za-z0-9_-]", "", str(run.get("workflow") or "run")) or "run"
+    run_id = re.sub(r"[^A-Za-z0-9_-]", "", str(run.get("id") or "")) or "report"
+    return f"{workflow}-{run_id}.md"
+
+
+def run_report(run: dict) -> str | None:
+    """Markdown for a run with a result, or None while it has none."""
+    result = (run.get("result") or "").strip()
+    if not result:
+        return None
+    definition = WORKFLOWS.get(run.get("workflow") or "")
+    name = definition.name if definition else str(run.get("workflow") or "Run")
+    lines = [
+        f"# {name} report",
+        "",
+        f"- Workflow: {name} (`{run.get('workflow')}`)"
+        + (", read-only" if definition and definition.read_only else ""),
+        f"- Run: `{run.get('id')}`, {run.get('status')}, started {run.get('created_at')}",
+    ]
+    if run.get("target"):
+        lines.append(f"- Target: `{run['target']}`")
+    if run.get("status") != "completed":
+        # verification_failed: the result is the failing gate's report.
+        lines.append(f"- Note: the run did not complete ({run.get('error') or run.get('status')}).")
+    lines += ["", "## Task", "", str(run.get("task") or "").strip(), "", "---", "", result, ""]
+    return "\n".join(lines)
