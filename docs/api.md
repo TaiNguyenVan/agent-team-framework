@@ -173,6 +173,9 @@ Các trường chính:
 | `checkpoints` | Các bước đã xong: `step_index`, `agent_id`, `created_at` |
 | `resumable` | `true` nếu run có thể Resume ngay |
 | `resume_from` | Agent mà Resume sẽ chạy tiếp, hoặc `null` |
+| `journal` | Khi run Resume được và bước dở có nhật ký: `step_index`, `agent_id`, `counts` (số mục theo loại, ví dụ `model_result`, `tool_result`). Không thì `null` |
+| `snapshots` | Snapshot git của workspace: `step_index` (-1 là trước run), `agent_id`, `commit_sha`, `created_at` |
+| `restore_point` | Snapshot mà `restore_workspace` sẽ khôi phục, hoặc `null` nếu không có |
 | `activity` | Agent đang chạy đang làm gì và lần cuối có tín hiệu, xem bên dưới |
 | `stuck_after_seconds` | Ngưỡng cảnh báo treo (`AGENT_STUCK_AFTER`) |
 
@@ -317,15 +320,20 @@ Chạy tiếp một run `failed`, `cancelled` hoặc `interrupted` từ bước 
 POST /api/runs/{run_id}/resume
 Content-Type: application/json
 
-{}
+{"restore_workspace": false}
 ```
 
-- Output của các bước đã xong được lấy từ checkpoint và gửi cho các agent sau như lần chạy đầu. Các bước này không gọi model lại và approval của chúng không bị hỏi lại.
-- Bước chưa xong chạy lại từ đầu bước đó. Tool call và approval của lần chạy dở không được phát lại, nên nếu agent yêu cầu lại `write_file` hay `run_command` thì sẽ có approval mới. Approval còn treo từ lần trước được chuyển sang `rejected`.
-- Token đã dùng trước đó vẫn được tính vào `AGENT_MAX_RUN_TOKENS`. Run dừng vì chạm giới hạn này sẽ dừng lại ngay nếu Resume mà không tăng giới hạn.
-- Có event `RUN_RESUMED` với `data.from_step`, `data.reused_agents` và `data.resume_count`.
+| Trường | Bắt buộc | Ý nghĩa |
+|---|---|---|
+| `restore_workspace` | Không | `true` để khôi phục workspace về `restore_point` rồi chạy lại bước dở từ đầu. Mặc định `false` |
 
-Response `200`: run detail. `404` nếu không có run. `409` nếu run đang chạy, đã `completed`, workflow của nó không còn, hoặc mọi bước đã xong.
+- Output của các bước đã xong được lấy từ checkpoint và gửi cho các agent sau như lần chạy đầu. Các bước này không gọi model lại và approval của chúng không bị hỏi lại.
+- Bước chưa xong chạy tiếp từ nhật ký: câu trả lời model, kết quả tool và quyết định approval đã ghi được dùng lại (`STEP_REPLAY`, `TOOL_CALL_REPLAYED`, `APPROVAL_REUSED`). `run_command` đã duyệt mà chưa có kết quả thì được hỏi duyệt lại, payload có `resume_note`. Approval còn treo từ lần trước được chuyển sang `rejected` và hỏi lại.
+- Với `restore_workspace: true`, trạng thái workspace hiện tại được snapshot trước rồi mới khôi phục, nên không mất gì (`WORKSPACE_RESTORED`, `data.before_restore`). `409` nếu run không có snapshot để khôi phục.
+- Token đã dùng trước đó vẫn được tính vào `AGENT_MAX_RUN_TOKENS`. Run dừng vì chạm giới hạn này sẽ dừng lại ngay nếu Resume mà không tăng giới hạn.
+- Có event `RUN_RESUMED` với `data.from_step`, `data.reused_agents`, `data.resume_count`, `data.auto` (tự Resume khi khởi động), `data.restored_workspace` và `data.journal` (số mục nhật ký theo loại).
+
+Response `200`: run detail. `400` nếu `restore_workspace` không phải boolean. `404` nếu không có run. `409` nếu run đang chạy, đã `completed`, workflow của nó không còn, mọi bước đã xong, hoặc không khôi phục được workspace.
 
 ## GET /openapi.json
 
@@ -352,6 +360,14 @@ http://127.0.0.1:8765/docs/architecture.md
 | `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn. Khi lỗi từ model, `data.reason` là `provider_error`, kèm `data.retryable` và `data.status` (mã HTTP nếu có) |
 | `RUN_INTERRUPTED` | Server khởi động lại thấy run còn dở, chuyển nó sang `interrupted`. `data.previous_status`, `data.expired_approvals` |
 | `RUN_RESUMED` | Run được Resume, xem `POST /api/runs/{run_id}/resume` |
+| `AUTO_RESUME_SKIPPED` | `AGENT_AUTO_RESUME` bật nhưng run không được tự Resume. `data.reason` |
+| `STEP_REPLAY` | Bước chạy tiếp từ nhật ký. `data.step_index`, `data.model_calls`, `data.tool_results` |
+| `STEP_JOURNAL_DISCARDED` | Nhật ký của bước không khớp prompt hiện tại nên bị bỏ, bước chạy lại từ đầu |
+| `TOOL_CALL_REPLAYED` | Kết quả tool đã ghi được dùng lại, tool không chạy lại. `data.tool`, `data.arguments`, `data.output` |
+| `APPROVAL_REUSED` | Quyết định approval đã ghi được dùng lại. `data.approval_id`, `data.approved`, `data.action` |
+| `WORKSPACE_SNAPSHOT_SKIPPED` | Không snapshot được vì workspace không phải git repo gốc hoặc thiếu git. `data.reason` |
+| `WORKSPACE_SNAPSHOT_FAILED` | Một lần snapshot lỗi; run vẫn chạy. `data.step_index`, `data.error` |
+| `WORKSPACE_RESTORED` | Workspace được khôi phục khi Resume. `data.commit`, `data.step_index`, `data.before_restore`, `data.restored`, `data.deleted` |
 | `MODEL_CALL_RETRY` | Gọi model lỗi tạm thời, sẽ thử lại. `data.attempt`, `data.max_attempts`, `data.delay_seconds`, `data.error`, `data.status`, `data.retry_after` |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |

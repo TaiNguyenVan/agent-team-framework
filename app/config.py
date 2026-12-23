@@ -54,6 +54,14 @@ class Settings:
     stuck_after_seconds: int = 90
     # Tokens one run may use across all agents; 0 means no limit.
     max_run_tokens: int = 0
+    # Snapshot the workspace with git before a run and after each step
+    # (only when the workspace is the root of a git repository).
+    snapshots: bool = True
+    # Resume runs that a stopped server left interrupted when it starts again.
+    auto_resume: bool = False
+    # Stop resuming a run automatically after this many automatic resumes,
+    # so a step that crashes the server cannot loop forever.
+    auto_resume_max: int = 3
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -92,6 +100,9 @@ class Settings:
             retry_base_delay_seconds=_env_float("AGENT_RETRY_BASE_DELAY", 2.0),
             retry_max_delay_seconds=_env_float("AGENT_RETRY_MAX_DELAY", 60.0),
             stuck_after_seconds=max(int(os.getenv("AGENT_STUCK_AFTER", "90")), 1),
+            snapshots=_env_bool("AGENT_SNAPSHOTS", True),
+            auto_resume=_env_bool("AGENT_AUTO_RESUME", False),
+            auto_resume_max=max(int(os.getenv("AGENT_AUTO_RESUME_MAX", "3")), 0),
         )
 
     @property
@@ -113,4 +124,6 @@ class Settings:
             "request_timeout_seconds": self.request_timeout_seconds,
             "max_retries": self.max_retries,
             "stuck_after_seconds": self.stuck_after_seconds,
+            "snapshots": self.snapshots,
+            "auto_resume": self.auto_resume,
         }

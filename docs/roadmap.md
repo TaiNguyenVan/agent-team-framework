@@ -75,8 +75,7 @@ Còn lại:
 
 - Authentication nếu mở API ngoài localhost.
 - Audit log đầy đủ.
-- Khôi phục run sau restart. (Đã có Resume theo bước: run dở chuyển sang `interrupted`, Resume chạy tiếp từ bước chưa xong.)
-- Chạy tiếp từ giữa một bước, xem `docs/architecture.md`.
+- Khôi phục run sau restart. (Đã có: run dở chuyển sang `interrupted`, Resume chạy tiếp từ giữa bước dở nhờ nhật ký bước, snapshot workspace bằng git, tùy chọn tự Resume.)
 - Quản lý session/project/profile.
 - Báo cáo token, thời gian, chi phí và chất lượng.
 - Bộ test tích hợp với provider giả lập tool calling.

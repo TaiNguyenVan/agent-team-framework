@@ -26,6 +26,25 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_RETRY_MAX_DELAY` | `60` | Số giây chờ tối đa giữa hai lần thử lại |
 | `AGENT_STUCK_AFTER` | `90` | Dashboard cảnh báo agent có thể bị treo khi không nhận được dữ liệu từ model quá số giây này |
 | `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
+| `AGENT_SNAPSHOTS` | `1` | Snapshot workspace bằng git trước run và sau mỗi bước, khi workspace là thư mục gốc của một git repo. Không đụng tới branch, index hay file của bạn. `0` để tắt |
+| `AGENT_AUTO_RESUME` | `0` | `1` để server tự Resume các run bị ngắt (`interrupted`) khi khởi động lại, khỏi phải bấm. Không tự khôi phục workspace |
+| `AGENT_AUTO_RESUME_MAX` | `3` | Một run được tự Resume tối đa bấy nhiêu lần, để bước làm sập server không lặp mãi |
+
+## Chạy tiếp sau khi server chết
+
+Mỗi bước ghi nhật ký vào SQLite ngay khi có: câu trả lời của model, tool call, quyết định approval và kết quả tool. Nhật ký bị xóa cùng lúc checkpoint của bước được lưu. Server chết giữa bước thì khi khởi động lại run chuyển sang `interrupted`, và Resume chạy tiếp từ chỗ dừng thay vì làm lại cả bước. Database chạy ở chế độ WAL với `synchronous=FULL`, nên mỗi lần ghi đã nằm trên đĩa trước khi chạy tiếp. Đặt `AGENT_DB` trên ổ local, không phải ổ mạng: WAL không dùng được trên ổ mạng (SQLite tự quay về chế độ thường, vẫn an toàn khi crash).
+
+Khi workspace là thư mục gốc của một git repo, server snapshot workspace trước run và sau mỗi bước vào `refs/agent-team/runs/<run_id>`. Snapshot dùng index tạm, nên branch, index và file của bạn không bị đổi; ref này không phải branch nên `git push` thường không đẩy nó lên. Snapshot bỏ qua file trong `.gitignore` và file secret (`.env`, key...). Xóa snapshot của mọi run:
+
+```powershell
+git for-each-ref refs/agent-team --format="delete %(refname)" | git update-ref --stdin
+```
+
+Bật tự Resume khi khởi động:
+
+```powershell
+$env:AGENT_AUTO_RESUME = "1"; py -3 main.py
+```
 
 ## Giới hạn token mỗi run
 

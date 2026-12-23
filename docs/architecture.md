@@ -159,6 +159,10 @@ SQLite lưu ba nhóm dữ liệu:
 | `events` | Event theo thời gian: run/agent/tool/approval |
 | `approvals` | Yêu cầu phê duyệt, payload tool, quyết định |
 | `checkpoints` | Mỗi bước đã xong: agent, output, token, approval của bước |
+| `step_journal` | Nhật ký của bước đang chạy: câu trả lời model, tool call, approval, kết quả tool. Xóa cùng transaction với checkpoint của bước |
+| `snapshots` | Commit git của workspace trước run (`step_index` -1) và sau mỗi bước |
+
+Database chạy ở WAL với `synchronous=FULL`: mỗi lần ghi đã trên đĩa khi lệnh trả về, kể cả khi mất điện ngay sau đó.
 
 Trạng thái agent đang chạy, cờ hủy, approval đang chờ và heartbeat được giữ trong bộ nhớ của `WorkflowManager`. Run không chạy trong process hiện tại thì trạng thái agent được suy ra từ checkpoint.
 
@@ -166,18 +170,36 @@ Trạng thái agent đang chạy, cờ hủy, approval đang chờ và heartbeat
 
 - **Retry:** `WorkflowManager._chat()` bọc mỗi lần gọi model. `ProviderError.retryable` cho biết lỗi có đáng thử lại không (lỗi mạng, timeout, stream bị cắt, HTTP 408/429/5xx). Thời gian chờ tính trong `app/retry.py`: exponential backoff có jitter, hoặc đúng `Retry-After` của server. Vì retry nằm ở workflow nên provider tự viết chỉ cần raise `ProviderError(retryable=True)` là được thử lại.
 - **Checkpoint:** sau mỗi bước xong, `_run_workflow()` lưu output, token và id các approval của bước vào bảng `checkpoints`.
-- **Resume:** `resume_run()` lấy đoạn checkpoint liên tục từ bước 0 khớp với các bước của workflow, dựng lại context từ output đã lưu và chạy tiếp từ bước đầu chưa có checkpoint. Bước đó chạy lại từ đầu.
+- **Resume:** `resume_run()` lấy đoạn checkpoint liên tục từ bước 0 khớp với các bước của workflow, dựng lại context từ output đã lưu và chạy tiếp từ bước đầu chưa có checkpoint. Bước đó chạy tiếp từ nhật ký của nó (bên dưới).
+- **Tự Resume:** `AGENT_AUTO_RESUME=1` làm `serve()` gọi `resume_interrupted_runs()` sau khi khởi tạo, cho các run vừa bị chuyển sang `interrupted`. Một run đã tự Resume `AGENT_AUTO_RESUME_MAX` lần thì không tự Resume nữa (`AUTO_RESUME_SKIPPED`).
 - **Restart:** khi `WorkflowManager` khởi tạo, run còn `queued`, `running` hoặc `waiting_approval` được chuyển sang `interrupted` (thread của nó đã mất cùng process cũ) và approval đang chờ bị chuyển sang `rejected`. Vì vậy chỉ chạy một server cho mỗi file SQLite.
 
-### Chạy tiếp từ giữa một bước (chưa làm)
+### Nhật ký bước và chạy tiếp từ giữa bước
 
-Resume hiện chạy lại cả bước dở. Muốn chạy tiếp từ giữa bước, ví dụ Developer đã ghi 3 trong 5 file, cần thêm:
+`_run_agent()` ghi vào `step_journal` ngay khi mỗi việc xảy ra (write-ahead):
 
-1. Lưu lịch sử hội thoại của bước (`messages`, gồm cả `tool_calls` và kết quả tool) sau mỗi lần gọi model và mỗi tool call, không chỉ output cuối.
-2. Ghi lại tool call nào đã chạy xong và kết quả của nó, để khi chạy tiếp không chạy lại tool có tác dụng phụ (`write_file`, `run_command`). Tool call đang chạy dở lúc server dừng thì không biết đã có tác dụng hay chưa, nên phải hỏi người dùng.
-3. Liên kết approval với từng tool call cụ thể, để approval đã cho không bị hỏi lại và approval chưa dùng không bị dùng nhầm.
-4. Kiểm tra workspace chưa bị đổi ngoài luồng (ví dụ hash các file agent đã ghi), vì lịch sử hội thoại mô tả trạng thái file lúc đó.
-5. Chấp nhận rằng model không trả lời giống hệt lần trước: chạy tiếp là gửi lại lịch sử đã lưu và để model đi tiếp, không phải phát lại.
+| `kind` | Khi nào | Dữ liệu |
+|---|---|---|
+| `step_started` | Bắt đầu bước | `fingerprint`: hash của prompt đầu và tool được cấp |
+| `model_result` | Sau mỗi lần gọi model | `turn`, `content`, `tool_calls`, `usage` |
+| `tool_started` | Trước khi chạy tool (và trước approval) | `turn`, `index`, `tool`, `arguments` |
+| `approval_requested` | Khi tạo approval | `approval_id` |
+| `approval_decided` | Khi người dùng quyết định | `approval_id`, `approved` |
+| `tool_result` | Sau khi tool xong hoặc lỗi | `output`, `event_type` |
+
+Khi bước bắt đầu mà nhật ký của nó đã có (run được Resume), `StepReplay` đọc lại nhật ký và vòng lặp đi qua các `turn` đã ghi mà không gọi model: dùng lại `content` và `tool_calls`, cộng lại `usage` của các lần gọi đó (token của agent đang dở không bị tính hai lần). Với từng tool call:
+
+- Đã có `tool_result`: dùng lại kết quả, không chạy lại, không hỏi lại approval (`TOOL_CALL_REPLAYED`). Model đã dựa vào kết quả này ở các turn sau, nên phải dùng đúng nó.
+- Có approval đã quyết định nhưng chưa có kết quả (server chết lúc tool đang chạy): tool chỉ đọc và `write_file` chạy lại với quyết định cũ (`APPROVAL_REUSED`), vì chạy lại cho cùng kết quả. `run_command` (`REPLAY_UNSAFE_TOOLS`) thì hỏi duyệt lại với `payload.resume_note`, vì lệnh có thể đã chạy và chạy lại chưa chắc an toàn. Nếu nhật ký thiếu `approval_decided` nhưng bảng `approvals` ghi `approved` (server chết giữa hai lần ghi), quyết định đó vẫn được dùng; `rejected` thì không, vì approval treo bị chuyển sang `rejected` khi khởi động lại.
+- Approval chưa quyết định, hoặc tool chưa bắt đầu: chạy như bình thường.
+
+Sau turn cuối đã ghi, model được gọi tiếp như thường. Hủy run lúc đang chờ approval không ghi kết quả tool, nên Resume sẽ hỏi lại approval đó. Nếu `fingerprint` không khớp (workflow, prompt hay output bước trước đã đổi), nhật ký bị bỏ (`STEP_JOURNAL_DISCARDED`) và bước chạy lại từ đầu.
+
+### Snapshot workspace
+
+`app/snapshots.py` dùng `GIT_INDEX_FILE` tạm: `read-tree HEAD`, bỏ file secret, `add -A` (theo `.gitignore`, trừ secret), `write-tree`, `commit-tree` lên chuỗi commit của run, rồi `update-ref refs/agent-team/runs/<run_id>`. Branch, `HEAD`, index và file trong workspace không bị đổi. Snapshot chụp trước bước đầu (`step_index` -1) và sau mỗi bước; workspace không phải git repo gốc hoặc thiếu git thì bỏ qua với `WORKSPACE_SNAPSHOT_SKIPPED`, lỗi snapshot chỉ ghi `WORKSPACE_SNAPSHOT_FAILED` chứ không làm run lỗi.
+
+`resume_run(restore_workspace=True)` lấy snapshot ngay trước bước dở (sau bước trước nó), snapshot trạng thái hiện tại vào chuỗi trước (`before_restore`), rồi khôi phục: file sửa hoặc xóa từ lúc đó được ghi lại, file mới thêm bị xóa; file bị ignore và file secret giữ nguyên. Nhật ký bị bỏ và bước dở chạy lại từ đầu, vì nhật ký mô tả các file vừa bị khôi phục.
 
 ### Streaming và heartbeat
 
@@ -189,8 +211,9 @@ Mỗi chunk, dòng keep-alive hay text suy nghĩ gọi callback `on_activity`, c
 
 Event nội bộ v0.1 dùng các type dễ hiểu:
 
-- `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `RUN_CANCELLED`, `RUN_INTERRUPTED`, `RUN_RESUMED`
-- `MODEL_CALL_RETRY`
+- `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `RUN_CANCELLED`, `RUN_INTERRUPTED`, `RUN_RESUMED`, `AUTO_RESUME_SKIPPED`
+- `MODEL_CALL_RETRY`, `STEP_REPLAY`, `STEP_JOURNAL_DISCARDED`, `TOOL_CALL_REPLAYED`, `APPROVAL_REUSED`
+- `WORKSPACE_SNAPSHOT_SKIPPED`, `WORKSPACE_SNAPSHOT_FAILED`, `WORKSPACE_RESTORED`
 - `AGENT_STARTED`, `AGENT_FINISHED`
 - `TOOL_CALL_STARTED`, `TOOL_CALL_FINISHED`, `TOOL_CALL_ERROR`
 - `APPROVAL_REQUESTED`, `APPROVAL_DECIDED`, `APPROVAL_TIMEOUT`
