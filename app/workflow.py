@@ -1501,6 +1501,7 @@ class WorkflowManager:
                 "usage": agent_usage,
                 "timing": {**step_timing, "wall_ms": _ms(time.monotonic() - step_started)},
                 "fix_attempt": fix_number,
+                "gate": gate,
                 "verdict": verdict,
                 "tool_calls_skipped": skipped_calls,
             },

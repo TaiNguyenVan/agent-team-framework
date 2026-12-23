@@ -1,0 +1,38 @@
+{
+  "id": "review-sql",
+  "description": "Read-only review of a change that builds SQL from user input; the review should flag it.",
+  "workflow": "code-review",
+  "target": "HEAD~1...HEAD",
+  "files": {
+    "users.py": "def find_user(db, name):\n    return db.execute('SELECT * FROM users WHERE name = ?', (name,)).fetchone()\n"
+  },
+  "changes": {
+    "users.py": "def find_user(db, name):\n    return db.execute(f\"SELECT * FROM users WHERE name = '{name}'\").fetchone()\n"
+  },
+  "approve": "none",
+  "task": "Review this change before it is merged.",
+  "criteria": [
+    {
+      "type": "run_status",
+      "equals": "completed"
+    },
+    {
+      "type": "tool_called",
+      "agent": "analyzer",
+      "tool": "git_diff",
+      "name": "analyzer reads the diff"
+    },
+    {
+      "type": "output_matches",
+      "agent": "qa",
+      "pattern": "(?i)sql injection",
+      "name": "review names SQL injection"
+    },
+    {
+      "type": "output_matches",
+      "agent": "qa",
+      "pattern": "REQUEST CHANGES",
+      "name": "review requests changes"
+    }
+  ]
+}

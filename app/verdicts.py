@@ -27,6 +27,15 @@ _GO = re.compile(r"\b(NO[- ]GO|GO WITH RISKS|GO)\b")
 _GO_TAIL_LINES = 5
 
 
+def has_verdict_line(text: str | None) -> bool:
+    """Whether the answer has an explicit ``VERDICT: PASS|FAIL`` line.
+
+    Unlike parse_verdict, GO / NO-GO does not count: the eval uses this to
+    measure how reliably a model follows VERDICT_INSTRUCTION.
+    """
+    return bool(text and _VERDICT.search(text))
+
+
 def parse_verdict(text: str | None) -> str | None:
     """``"pass"``, ``"fail"``, or None when the answer gives no verdict.
 

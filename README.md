@@ -182,6 +182,8 @@ Test kiểm tra cấu trúc team và workflow, giới hạn workspace (path trav
 
 ### CI
 
+Eval chất lượng chạy vài task mẫu có tiêu chí trên câu trả lời model đã ghi lại, để so model và prompt mà không tốn token: `python -m app.evals`. Xem [docs/evals.md](docs/evals.md).
+
 GitHub Actions chạy toàn bộ test trên Ubuntu và Windows với Python 3.11 và 3.12 cho mỗi push và pull request vào `main`. CI luôn dùng mock mode và không cần secret nào. Xem [`.github/workflows/tests.yml`](.github/workflows/tests.yml).
 
 ## API nhanh
@@ -235,8 +237,11 @@ agent-team-framework/
 │   ├── store.py            # SQLite: runs/events/approvals
 │   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs
 │   ├── dashboard.py        # Dashboard HTML/CSS/JS tối thiểu
+│   ├── evals.py            # Eval chất lượng: python -m app.evals
+│   ├── replay.py           # Ghi lại và phát lại câu trả lời model
 │   └── openapi.py          # Mô tả OpenAPI
 ├── docs/                   # Kiến trúc, team, API, code, cấu hình, bảo mật, roadmap
+├── evals/                  # Task mẫu (cases/) và câu trả lời đã ghi (recordings/)
 ├── tests/
 │   └── test_framework.py
 ├── workspace-demo/         # Workspace mặc định cho agent

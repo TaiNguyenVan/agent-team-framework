@@ -1,0 +1,47 @@
+{
+  "id": "bugfix-average",
+  "description": "Bug fix: the investigator should read the code, the fix should handle an empty list, unit test and QA give a verdict.",
+  "workflow": "bugfix",
+  "task": "average([]) in stats.py raises ZeroDivisionError. It should return 0.0 for an empty list. Fix it and add a regression test.",
+  "files": {
+    "stats.py": "def average(values):\n    return sum(values) / len(values)\n",
+    "test_stats.py": "import unittest\n\nfrom stats import average\n\n\nclass AverageTests(unittest.TestCase):\n    def test_average(self):\n        self.assertEqual(average([1, 2, 3]), 2)\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+  },
+  "approve": "writes",
+  "criteria": [
+    {
+      "type": "run_status",
+      "equals": "completed"
+    },
+    {
+      "type": "verdict_lines",
+      "agents": [
+        "unit-test",
+        "qa"
+      ],
+      "name": "unit test and QA write a VERDICT line"
+    },
+    {
+      "type": "tool_called",
+      "agent": "investigator",
+      "tool": "read_file",
+      "name": "investigator reads the code"
+    },
+    {
+      "type": "file_contains",
+      "path": "stats.py",
+      "pattern": "if not values|len\\(values\\) == 0",
+      "name": "fix handles an empty list"
+    },
+    {
+      "type": "output_matches",
+      "agent": "qa",
+      "pattern": "\\b(GO|GO WITH RISKS|NO-GO)\\b",
+      "name": "QA gives go/no-go"
+    },
+    {
+      "type": "max_fix_attempts",
+      "value": 1
+    }
+  ]
+}

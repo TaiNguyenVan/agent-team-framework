@@ -40,6 +40,8 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_SANDBOX_MEMORY` | `1g` | Giới hạn RAM của container |
 | `AGENT_SANDBOX_CPUS` | `1` | Số CPU container được dùng |
 | `AGENT_SANDBOX_PIDS` | `256` | Số tiến trình tối đa trong container |
+| `AGENT_RECORD` | Rỗng | Đường dẫn file `.jsonl`. Mọi câu trả lời của model được ghi thêm vào file này, để phát lại sau. Xem [Eval chất lượng](evals.md) |
+| `AGENT_REPLAY` | Rỗng | Đường dẫn một recording. Server trả lời mọi lần gọi model từ file này thay vì gọi model |
 | `AGENT_SANDBOX_USER` | Tự chọn | User chạy lệnh trong container. Mặc định là uid:gid của bạn trên Linux/macOS, `1000:1000` trên Windows |
 
 ## Giới hạn và sandbox cho `run_command`

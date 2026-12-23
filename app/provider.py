@@ -365,6 +365,12 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
 
 
 def build_provider(settings: Settings):
-    if settings.mock:
-        return MockProvider()
-    return OpenAICompatibleProvider(settings)
+    from .replay import RecordingProvider, ReplayProvider
+
+    if settings.replay_path:
+        return ReplayProvider(settings.replay_path)
+    provider = MockProvider() if settings.mock else OpenAICompatibleProvider(settings)
+    if settings.record_path:
+        label = "mock" if settings.mock else settings.model
+        provider = RecordingProvider(provider, settings.record_path, label=label)
+    return provider

@@ -23,6 +23,11 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_path(name: str) -> Path | None:
+    value = (os.getenv(name) or "").strip()
+    return Path(value) if value else None
+
+
 def _sandbox_mode(value: str | None) -> str:
     mode = (value or "").strip().lower()
     if mode in {"", "off", "none", "0", "false", "no"}:
@@ -99,6 +104,10 @@ class Settings:
     command_allow: str | None = None
     command_deny: str | None = None
     command_timeout_seconds: int = 120
+    # Append every model answer to this JSON Lines file (app/replay.py).
+    record_path: Path | None = None
+    # Answer every model call from this recording instead of a model.
+    replay_path: Path | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -152,6 +161,8 @@ class Settings:
             command_allow=os.getenv("AGENT_COMMAND_ALLOW"),
             command_deny=os.getenv("AGENT_COMMAND_DENY"),
             command_timeout_seconds=max(int(os.getenv("AGENT_COMMAND_TIMEOUT", "120")), 1),
+            record_path=_env_path("AGENT_RECORD"),
+            replay_path=_env_path("AGENT_REPLAY"),
         )
 
     def command_policy(self) -> CommandPolicy:
@@ -169,6 +180,8 @@ class Settings:
 
     @property
     def provider_mode(self) -> str:
+        if self.replay_path:
+            return "replay"
         return "mock" if self.mock else "openai-compatible"
 
     def public_dict(self) -> dict:
@@ -195,4 +208,6 @@ class Settings:
             "sandbox_image": self.sandbox_image if self.sandbox == "docker" else None,
             "sandbox_network": self.sandbox_network if self.sandbox == "docker" else None,
             "command_timeout_seconds": self.command_timeout_seconds,
+            "recording": bool(self.record_path),
+            "replay": self.replay_path.name if self.replay_path else None,
         }
