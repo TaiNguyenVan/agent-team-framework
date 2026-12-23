@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-team-framework"
+version = "0.2.0"
+description = "A local team of AI agents (product owner to QA) with a dashboard, approval-gated tools and resumable runs. Standard library only."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Tai Nguyen" }]
+keywords = ["ai", "agents", "llm", "multi-agent", "mcp", "agile", "code-review"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+]
+# No runtime dependencies: the framework uses only the standard library.
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/TaiNguyenVan/agent-team-framework"
+Documentation = "https://github.com/TaiNguyenVan/agent-team-framework/tree/main/docs"
+Issues = "https://github.com/TaiNguyenVan/agent-team-framework/issues"
+Changelog = "https://github.com/TaiNguyenVan/agent-team-framework/blob/main/CHANGELOG.md"
+
+[project.scripts]
+agent-team = "agent_team.cli:main"
+
+# The code lives in app/ in this repository and is installed as the
+# package agent_team, with the docs and the eval cases as package data.
+[tool.setuptools]
+packages = ["agent_team", "agent_team.docs", "agent_team.evals_data"]
+
+[tool.setuptools.package-dir]
+agent_team = "app"
+"agent_team.docs" = "docs"
+"agent_team.evals_data" = "evals"
+
+[tool.setuptools.package-data]
+"agent_team.docs" = ["*.md"]
+"agent_team.evals_data" = ["cases/*.json", "recordings/*/*.jsonl"]

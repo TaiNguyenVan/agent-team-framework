@@ -38,9 +38,18 @@ from .config import Settings
 from .replay import RecordingProvider, ReplayProvider, forget_recording
 from .verdicts import has_verdict_line
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CASES = ROOT / "evals" / "cases"
-DEFAULT_RECORDINGS = ROOT / "evals" / "recordings"
+def _data_dir() -> Path:
+    """evals/ of this repository, or the copy installed with the package."""
+    here = Path(__file__).resolve().parent
+    for candidate in (here.parent / "evals", here / "evals_data"):
+        if (candidate / "cases").is_dir():
+            return candidate
+    return Path.cwd() / "evals"
+
+
+DATA = _data_dir()
+DEFAULT_CASES = DATA / "cases"
+DEFAULT_RECORDINGS = DATA / "recordings"
 APPROVE_MODES = ("none", "writes", "all")
 FINAL = {"completed", "failed", "cancelled", "interrupted"}
 
@@ -482,8 +491,8 @@ def evaluate(
     return report
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m app.evals", description=__doc__.split("\n\n")[0])
+def main(argv: list[str] | None = None, prog: str = "python -m app.evals") -> int:
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__.split("\n\n")[0])
     parser.add_argument("--cases", type=Path, default=DEFAULT_CASES, help="folder of case files")
     parser.add_argument("--recordings", type=Path, default=DEFAULT_RECORDINGS, help="folder of labels")
     parser.add_argument("--label", action="append", help="only these labels (repeatable)")

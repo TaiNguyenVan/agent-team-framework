@@ -1,0 +1,28 @@
+# Changelog
+
+## 0.2.0 (2026-12-23)
+
+Packaging and the first release with a version tag.
+
+### Added
+
+- `pip install` support (`pyproject.toml`): the code installs as the package `agent_team`, with the `agent-team` command (`serve`, `eval`) and `python -m agent_team`. No runtime dependencies. (#16)
+- English README; the Vietnamese one is `README.vi.md`. (#16)
+- Independent steps run at the same time (Researcher, Analyzer, Investigator; the three test steps), and a lock per workspace so two runs never write the same files at once. (#15)
+- MCP client: tools from MCP servers declared in `AGENT_MCP_CONFIG`, over stdio or Streamable HTTP, with approval for every tool not listed as read-only. (#14)
+- A model and provider per role (`AGENT_MODELS`), and an Anthropic (Claude) provider. (#13)
+- Quality eval: record real model answers, replay them and score sample tasks, including how often test and QA steps write a `VERDICT:` line. (#12)
+- Fix loop: a test or QA step that reports `VERDICT: FAIL` sends the work back to the Developer; the last tool round no longer loses its results. (#11)
+- A diff on the `write_file` approval card, and timing of every model call, tool call and step. (#10)
+- Command policy for `run_command` and an optional Docker sandbox. (#9)
+- Resume in the middle of a step: step journal, safe replay, git snapshots of the workspace, optional automatic resume. (#8)
+- Retries for model calls, resume from the failed step, streaming and stuck-agent warnings. (#7)
+- Token usage per agent and per run. (#5)
+
+### Fixed
+
+- Review findings: ignored folders checked against the absolute path, Windows command splitting, secret files readable by tools, environment secrets passed to commands; a per-run token limit. (#6)
+
+## 0.1.0
+
+The first skeleton: 13 agents, the `feature`, `bugfix` and `code-review` workflows, mock and OpenAI-compatible providers, approval-gated tools, SQLite, the HTTP API and the dashboard. (#1-#4)

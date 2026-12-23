@@ -3986,3 +3986,35 @@ class WorkspaceLockTests(CrashTestCase):
                 review = two.create_run("Review", "code-review", "HEAD~1...HEAD")["id"]
                 self.assertEqual(wait_for_run(two, review, approve=False)["status"], "completed")
             self.assertEqual(wait_for_run(one, first)["status"], "completed")
+
+
+class PackagingTests(unittest.TestCase):
+    def test_version_matches_pyproject(self):
+        import re
+        from app import __version__
+        text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        self.assertEqual(re.search(r'^version = "([^"]+)"', text, re.M).group(1), __version__)
+
+    def test_cli_version_and_eval(self):
+        from app import __version__
+        from app.cli import main
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            main(["--version"])
+        self.assertIn(__version__, out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["eval", "--label", "mock"]), 0)
+        self.assertIn("== mock:", out.getvalue())
+
+    def test_cli_serve_sets_the_environment(self):
+        from app.cli import main
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}), \
+                mock.patch("app.server.serve") as serve:
+            self.assertEqual(main(["serve", "--port", "9999", "--workspace", tmp, "--mock"]), 0)
+            self.assertEqual(os.environ["AGENT_PORT"], "9999")
+            self.assertEqual(os.environ["AGENT_WORKSPACE"], tmp)
+            self.assertEqual(os.environ["AGENT_MOCK"], "1")
+        serve.assert_called_once()

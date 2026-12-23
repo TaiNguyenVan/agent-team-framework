@@ -16,7 +16,7 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AI_API_KEY` | Rỗng | Tên biến thay thế cho key |
 | `AI_MODEL` | `deepseek-coder` | Tên biến thay thế cho model |
 | `AI_PROVIDER` | `openai` | Provider mặc định: `openai` (endpoint tương thích OpenAI), `anthropic`, `mock`, hoặc tên một provider khai báo bằng `AGENT_PROVIDER_<TÊN>_*` |
-| `AGENT_MODELS` | Rỗng | Model của từng agent, ví dụ `po=deepseek-chat,developer=anthropic:claude-opus-5-6,*=local:qwen2.5-coder`. Xem [README](../README.md#mỗi-vai-trò-một-model) |
+| `AGENT_MODELS` | Rỗng | Model của từng agent, ví dụ `po=deepseek-chat,developer=anthropic:claude-opus-5-6,*=local:qwen2.5-coder`. Xem [README](../README.vi.md#mỗi-vai-trò-một-model) |
 | `ANTHROPIC_API_KEY` | Rỗng | Key Anthropic, cho provider `anthropic` |
 | `ANTHROPIC_AUTH_TOKEN` | Rỗng | Token dạng Bearer, dùng khi không có `ANTHROPIC_API_KEY` |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL của Anthropic API |
