@@ -3485,6 +3485,14 @@ def write_mcp_config(path: Path, **server) -> Path:
 class McpClientTests(unittest.TestCase):
     """MCP servers over stdio and Streamable HTTP (app/mcp.py)."""
 
+    def _tmpdir(self):
+        """A temporary folder removed after the MCP servers are stopped:
+        on Windows a running server's working folder cannot be deleted."""
+        import contextlib
+        path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, path, True)
+        return contextlib.nullcontext(path)
+
     def _manager(self, tmp: Path, **server):
         from app.mcp import McpManager, load_config
         from app.tools import command_env
@@ -3494,7 +3502,7 @@ class McpClientTests(unittest.TestCase):
 
     def test_config_is_checked(self):
         from app.mcp import load_config
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             path = Path(tmp) / "mcp.json"
             for bad in (
                 {},
@@ -3520,7 +3528,7 @@ class McpClientTests(unittest.TestCase):
         self.assertNotEqual(long, tool_name("server", "x" * 99))
 
     def test_stdio_server_tools_and_calls(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             root = Path(tmp)
             env = {"AGENT_TEST_SECRET_TOKEN": "hush", "AGENT_TEST_VISIBLE": "seen"}
             with mock.patch.dict(os.environ, env):
@@ -3548,13 +3556,13 @@ class McpClientTests(unittest.TestCase):
                 self.assertEqual(manager.status()[0]["state"], "running")
 
     def test_agents_and_tools_filters(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             manager = self._manager(Path(tmp), agents=["researcher"], tools=["echo"])
             self.assertEqual(manager.tools_for("developer", read_only=False), [])
             self.assertEqual([t.tool for t in manager.tools_for("researcher", read_only=False)], ["echo"])
 
     def test_a_stopped_server_is_started_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             manager = self._manager(Path(tmp))
             echo = next(t for t in manager.tools_for("qa", read_only=False) if t.tool == "echo")
             server = manager._servers["fake"]
@@ -3563,7 +3571,7 @@ class McpClientTests(unittest.TestCase):
             self.assertEqual(manager.call(echo, {"text": "again"}), "echo: again")
 
     def test_a_server_that_cannot_start_is_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             manager = self._manager(Path(tmp), command="no-such-mcp-server-xyz", args=[])
             events = []
             self.assertEqual(manager.tools_for("qa", read_only=False, on_event=lambda *e: events.append(e)), [])
@@ -3615,7 +3623,7 @@ class McpClientTests(unittest.TestCase):
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"AGENT_TEST_MCP_TOKEN": "t0k"}):
+        with self._tmpdir() as tmp, mock.patch.dict(os.environ, {"AGENT_TEST_MCP_TOKEN": "t0k"}):
             config = McpServerConfig(name="remote", url=url, headers={"Authorization": "Bearer ${AGENT_TEST_MCP_TOKEN}"}, read_only=("lookup",))
             manager = McpManager([config], Path(tmp), dict)
             with mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
@@ -3645,6 +3653,14 @@ class McpTeam:
 
 
 class WorkflowMcpTests(CrashTestCase):
+    def _tmpdir(self):
+        """A temporary folder removed after the MCP servers are stopped:
+        on Windows a running server's working folder cannot be deleted."""
+        import contextlib
+        path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, path, True)
+        return contextlib.nullcontext(path)
+
     def _manager(self, root: Path, **extra):
         (root / "workspace").mkdir(parents=True, exist_ok=True)
         config = write_mcp_config(root / "mcp.json", **extra.pop("server", {}))
@@ -3654,7 +3670,7 @@ class WorkflowMcpTests(CrashTestCase):
         return manager
 
     def test_mcp_tool_with_side_effects_waits_for_approval(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             root = Path(tmp)
             manager = self._manager(root, server={"read_only": ["echo"]})
             run = manager.create_run("Write a note", "bugfix")
@@ -3679,7 +3695,7 @@ class WorkflowMcpTests(CrashTestCase):
     def test_read_only_workflow_gets_only_read_only_tools(self):
         if not HAS_GIT:
             self.skipTest("git not installed")
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             root = Path(tmp)
             manager = self._manager(root, server={"read_only": ["echo"]})
             make_git_repo(root / "workspace")
@@ -3691,7 +3707,7 @@ class WorkflowMcpTests(CrashTestCase):
             self.assertNotIn("mcp__fake__write_note", tools)
 
     def test_sandbox_require_refuses_unsandboxed_mcp_tools(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             root = Path(tmp)
             manager = self._manager(root, sandbox="docker", sandbox_require=True)
             run = manager.create_run("Write a note", "bugfix")
@@ -3702,7 +3718,7 @@ class WorkflowMcpTests(CrashTestCase):
             self.assertFalse((root / "workspace" / "note.txt").exists())
 
     def test_mcp_endpoint_and_settings(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with self._tmpdir() as tmp:
             root = Path(tmp)
             manager = self._manager(root)
             self.assertTrue(manager.settings.public_dict()["mcp_config"])
