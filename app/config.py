@@ -4,6 +4,10 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .sandbox import CommandPolicy, DockerConfig, network_option
+
+SANDBOX_MODES = {"host", "docker"}
+
 
 def _env_float(name: str, default: float) -> float:
     value = os.getenv(name)
@@ -17,6 +21,15 @@ def _env_bool(name: str, default: bool = False) -> bool:
     if value is None:
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _sandbox_mode(value: str | None) -> str:
+    mode = (value or "").strip().lower()
+    if mode in {"", "off", "none", "0", "false", "no"}:
+        return "host"
+    if mode not in SANDBOX_MODES:
+        raise ValueError(f"AGENT_SANDBOX must be 'docker' or 'host', not {value!r}")
+    return mode
 
 
 @dataclass(frozen=True)
@@ -62,6 +75,24 @@ class Settings:
     # Stop resuming a run automatically after this many automatic resumes,
     # so a step that crashes the server cannot loop forever.
     auto_resume_max: int = 3
+    # Where run_command runs: "host" (this computer, with the command
+    # policy) or "docker" (one container per run; see app/sandbox.py).
+    sandbox: str = "host"
+    # With sandbox "docker": refuse commands when Docker cannot be used
+    # instead of running them on this computer.
+    sandbox_require: bool = False
+    sandbox_image: str = "python:3.12-slim"
+    # "none" (no network), "bridge", or another Docker network name.
+    sandbox_network: str = "none"
+    sandbox_memory: str = "1g"
+    sandbox_cpus: str = "1"
+    sandbox_pids: int = 256
+    # Docker --user; empty means the user's own uid:gid on Linux/macOS, else 1000:1000.
+    sandbox_user: str = ""
+    # Command policy lists (AGENT_COMMAND_ALLOW/DENY); None keeps the defaults.
+    command_allow: str | None = None
+    command_deny: str | None = None
+    command_timeout_seconds: int = 120
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -103,6 +134,30 @@ class Settings:
             snapshots=_env_bool("AGENT_SNAPSHOTS", True),
             auto_resume=_env_bool("AGENT_AUTO_RESUME", False),
             auto_resume_max=max(int(os.getenv("AGENT_AUTO_RESUME_MAX", "3")), 0),
+            sandbox=_sandbox_mode(os.getenv("AGENT_SANDBOX")),
+            sandbox_require=_env_bool("AGENT_SANDBOX_REQUIRE", False),
+            sandbox_image=(os.getenv("AGENT_SANDBOX_IMAGE") or "python:3.12-slim").strip(),
+            sandbox_network=network_option(os.getenv("AGENT_SANDBOX_NETWORK")),
+            sandbox_memory=(os.getenv("AGENT_SANDBOX_MEMORY") or "1g").strip(),
+            sandbox_cpus=(os.getenv("AGENT_SANDBOX_CPUS") or "1").strip(),
+            sandbox_pids=max(int(os.getenv("AGENT_SANDBOX_PIDS", "256")), 1),
+            sandbox_user=(os.getenv("AGENT_SANDBOX_USER") or "").strip(),
+            command_allow=os.getenv("AGENT_COMMAND_ALLOW"),
+            command_deny=os.getenv("AGENT_COMMAND_DENY"),
+            command_timeout_seconds=max(int(os.getenv("AGENT_COMMAND_TIMEOUT", "120")), 1),
+        )
+
+    def command_policy(self) -> CommandPolicy:
+        return CommandPolicy.parse(self.command_allow, self.command_deny)
+
+    def docker_config(self) -> DockerConfig:
+        return DockerConfig(
+            image=self.sandbox_image,
+            network=self.sandbox_network,
+            memory=self.sandbox_memory,
+            cpus=self.sandbox_cpus,
+            pids=self.sandbox_pids,
+            user=self.sandbox_user,
         )
 
     @property
@@ -126,4 +181,9 @@ class Settings:
             "stuck_after_seconds": self.stuck_after_seconds,
             "snapshots": self.snapshots,
             "auto_resume": self.auto_resume,
+            "sandbox": self.sandbox,
+            "sandbox_require": self.sandbox_require,
+            "sandbox_image": self.sandbox_image if self.sandbox == "docker" else None,
+            "sandbox_network": self.sandbox_network if self.sandbox == "docker" else None,
+            "command_timeout_seconds": self.command_timeout_seconds,
         }

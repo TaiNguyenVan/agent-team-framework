@@ -13,6 +13,8 @@
 - Ghi file và chạy lệnh cần approval.
 - Tool file không đọc file secret và bỏ chúng khỏi kết quả liệt kê, tìm kiếm, `git_diff`, `git_show` (xem mục Secret trong workspace).
 - `run_command` không truyền cho lệnh các biến môi trường trông như secret, gồm API key của endpoint AI.
+- `run_command` chỉ chạy chương trình trong danh sách cho phép, không chạy shell, công cụ mạng hay lệnh đẩy dữ liệu đi (`git push`, `npm publish`), không đụng `.git`, và luôn chạy trong workspace. Lệnh bị chặn không được đưa lên để duyệt.
+- `AGENT_SANDBOX=docker` chạy lệnh trong container riêng của run: chỉ thấy workspace, `.git` chỉ đọc, file secret bị che, user thường, giới hạn RAM/CPU/tiến trình, không mạng, không biến môi trường của server.
 - `AGENT_MAX_RUN_TOKENS` có thể dừng run khi dùng quá số token cho phép.
 - Agent lập kế hoạch không có tool sửa code.
 - Researcher/Analyzer/Investigator/QA chỉ đọc.
@@ -24,7 +26,9 @@
 
 `run_command` chạy lệnh thật trong workspace sau approval. Approval là lớp bảo vệ chính. Hãy đọc kỹ command trước khi duyệt, đặc biệt lệnh xóa file, cài package, gọi mạng, sửa Git hoặc truy cập đường dẫn tuyệt đối.
 
-Sandbox đường dẫn chỉ áp dụng cho tool file. Một shell command đã được duyệt vẫn có thể truy cập ngoài workspace theo quyền của user Windows, kể cả đọc file secret mà tool file chặn. Version sau nên thêm allowlist lệnh test/build và container/VM sandbox.
+Khi không dùng Docker, lệnh chạy trên máy với quyền của user Windows. Danh sách lệnh chặn shell, công cụ mạng và tham số trỏ ra ngoài workspace, nhưng chỉ kiểm tra trên chữ của lệnh: một chương trình được phép như `python -c "..."`, `node -e`, `npm run` hay một test script vẫn có thể đọc file ngoài workspace, kể cả file secret mà tool file chặn, và gọi mạng. Nên bật `AGENT_SANDBOX=docker` khi trỏ `AGENT_WORKSPACE` tới project thật.
+
+Với Docker sandbox, lệnh không thấy gì ngoài workspace, nhưng vẫn sửa, xóa được file trong workspace và đọc được file trong đó trừ file secret đã che lúc container khởi động (file secret tạo sau đó thì không bị che). Container dùng chung nhân hệ điều hành với máy (với Docker Desktop là máy ảo của nó), nên không kín như máy ảo riêng. Bật mạng (`AGENT_SANDBOX_NETWORK=on`) thì lệnh gửi được dữ liệu trong workspace ra ngoài.
 
 Sau khi server chết, Resume không tự chạy lại một `run_command` đã duyệt mà chưa ghi được kết quả, vì lệnh có thể đã chạy một phần hoặc toàn bộ. Approval mới hiện `resume_note`; chỉ duyệt nếu chạy lại lệnh đó là an toàn.
 

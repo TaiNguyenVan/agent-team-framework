@@ -14,7 +14,8 @@ from .provider import ChatResult, ProviderError, build_provider
 from .retry import retry_delay
 from .snapshots import SnapshotError, WorkspaceSnapshots
 from .store import Store
-from .tools import ToolError, ToolExecutor, is_valid_git_target
+from .sandbox import DockerSandbox, RunSandbox, database_label
+from .tools import ToolError, ToolExecutor, find_secret_paths, is_valid_git_target
 from . import usage as token_usage
 from .workflows import (
     DEFAULT_WORKFLOW,
@@ -126,8 +127,10 @@ class WorkflowManager:
     endpoint and easy to debug. Independent stages can be parallelized later.
     """
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, docker_runner=None):
         self.settings = settings
+        # Runs docker commands (subprocess.run when None); tests pass a fake.
+        self.docker_runner = docker_runner
         self.store = Store(settings.database)
         self.provider = build_provider(settings)
         self._cancel_flags: dict[str, threading.Event] = {}
@@ -146,6 +149,16 @@ class WorkflowManager:
         self._lock = threading.Lock()
         # Runs this process marked interrupted when it started.
         self.interrupted_on_start: list[str] = []
+        self.command_policy = settings.command_policy()
+        # run_id -> where its run_command calls go (only with AGENT_SANDBOX=docker).
+        self._sandboxes: dict[str, RunSandbox] = {}
+        self._db_label = database_label(settings.database)
+        self.leftover_sandboxes_removed = 0
+        if settings.sandbox == "docker":
+            # Containers of runs that a stopped server never cleaned up.
+            self.leftover_sandboxes_removed = DockerSandbox.remove_leftovers(
+                settings.docker_config(), self._db_label, runner=docker_runner
+            )
         self._mark_interrupted_runs()
 
     def _mark_interrupted_runs(self) -> None:
@@ -731,6 +744,7 @@ class WorkflowManager:
             self.store.update_run(run_id, status="failed", error=str(exc))
             self.store.add_event(run_id, "RUN_ERROR", str(exc), data=data)
         finally:
+            self._close_sandbox(run_id)
             self._clear_activity(run_id)
             with self._lock:
                 self._active.discard(run_id)
@@ -740,6 +754,38 @@ class WorkflowManager:
                 for agent_id, status in statuses.items():
                     if status in {"running", "waiting_approval"}:
                         statuses[agent_id] = "stopped"
+
+    def _run_sandbox(self, run_id: str) -> RunSandbox | None:
+        """This run's sandbox (created once, started on its first command)."""
+        if self.settings.sandbox != "docker":
+            return None
+        with self._lock:
+            sandbox = self._sandboxes.get(run_id)
+            if sandbox is None:
+                sandbox = RunSandbox(
+                    "docker",
+                    self.settings.workspace,
+                    run_id,
+                    config=self.settings.docker_config(),
+                    require=self.settings.sandbox_require,
+                    db_label=self._db_label,
+                    on_event=lambda kind, message, data: self.store.add_event(
+                        run_id, kind, message, data=data
+                    ),
+                    runner=self.docker_runner,
+                    hidden_paths=lambda: find_secret_paths(self.settings.workspace),
+                )
+                self._sandboxes[run_id] = sandbox
+            return sandbox
+
+    def _close_sandbox(self, run_id: str) -> None:
+        with self._lock:
+            sandbox = self._sandboxes.pop(run_id, None)
+        if sandbox is not None:
+            try:
+                sandbox.close()
+            except Exception:  # cleanup must never change how the run ended
+                pass
 
     def _snapshotter(self, run_id: str) -> WorkspaceSnapshots | None:
         """Snapshots for this run, or None (with an event saying why)."""
@@ -968,7 +1014,13 @@ class WorkflowManager:
                 raise InterruptedError("Run cancelled by user")
             return decision
 
-        executor = ToolExecutor(self.settings.workspace, approval_callback=approve)
+        executor = ToolExecutor(
+            self.settings.workspace,
+            approval_callback=approve,
+            policy=self.command_policy,
+            sandbox=self._run_sandbox(run_id),
+            command_timeout_seconds=self.settings.command_timeout_seconds,
+        )
         tools = effective_tools(workflow, step, agent)
         tool_schemas = executor.schemas_for(tools) if tools else None
         replay = self._open_journal(run_id, step_index, agent_id, _fingerprint(messages, tools))
