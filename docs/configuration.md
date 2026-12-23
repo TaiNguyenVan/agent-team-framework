@@ -15,6 +15,20 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AI_BASE_URL` | Rỗng | Tên biến thay thế cho base URL |
 | `AI_API_KEY` | Rỗng | Tên biến thay thế cho key |
 | `AI_MODEL` | `deepseek-coder` | Tên biến thay thế cho model |
+| `AI_PROVIDER` | `openai` | Provider mặc định: `openai` (endpoint tương thích OpenAI), `anthropic`, `mock`, hoặc tên một provider khai báo bằng `AGENT_PROVIDER_<TÊN>_*` |
+| `AGENT_MODELS` | Rỗng | Model của từng agent, ví dụ `po=deepseek-chat,developer=anthropic:claude-opus-5-6,*=local:qwen2.5-coder`. Xem [README](../README.md#mỗi-vai-trò-một-model) |
+| `ANTHROPIC_API_KEY` | Rỗng | Key Anthropic, cho provider `anthropic` |
+| `ANTHROPIC_AUTH_TOKEN` | Rỗng | Token dạng Bearer, dùng khi không có `ANTHROPIC_API_KEY` |
+| `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Base URL của Anthropic API |
+| `ANTHROPIC_MODEL` | `claude-opus-5-6` | Model khi Claude là provider mặc định |
+| `ANTHROPIC_EFFORT` | `medium` | `low`, `medium`, `high`, `xhigh` hoặc `max`; `off` là để model tự chọn |
+| `ANTHROPIC_MAX_TOKENS` | `64000` | Số token output tối đa một lần gọi khi stream |
+| `ANTHROPIC_MAX_TOKENS_NO_STREAM` | `16000` | Như trên, khi không stream |
+| `ANTHROPIC_FALLBACKS` | `1` | Cho API tự chạy lại yêu cầu bị từ chối trên model khác (chỉ các model hỗ trợ). `0` để tắt |
+| `AGENT_PROVIDER_<TÊN>_KIND` | `openai` | Loại của provider `<tên>` dùng trong `AGENT_MODELS`: `openai` hoặc `anthropic` |
+| `AGENT_PROVIDER_<TÊN>_BASE_URL` | Rỗng | Base URL của provider đó |
+| `AGENT_PROVIDER_<TÊN>_API_KEY` | Rỗng | Key của provider đó |
+| `AGENT_PROVIDER_<TÊN>_MODEL` | Rỗng | Model mặc định khi provider đó là `AI_PROVIDER` |
 | `AGENT_WORKSPACE` | `workspace-demo` | Thư mục agent được phép đọc/ghi |
 | `AGENT_DB` | `data/agent-team.db` | File SQLite |
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự reject |

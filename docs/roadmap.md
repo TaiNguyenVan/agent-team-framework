@@ -46,7 +46,7 @@ Mục tiêu: thay dashboard tối thiểu bằng Agent Tree Dashboard đã chố
 
 Mục tiêu: dùng cùng team ở nhà với Claude API key.
 
-- Anthropic/Claude provider.
+- Anthropic/Claude provider. (Đã có: `AI_PROVIDER=anthropic` hoặc từng agent qua `AGENT_MODELS`.)
 - Profile Home tách workspace/log/memory/credential khỏi Company.
 - Chọn profile khi tạo run.
 - Theo dõi chi phí ước tính. (Số token theo agent và theo run đã có trên dashboard.)
@@ -69,7 +69,7 @@ Còn lại:
 - PO hỏi lại khi yêu cầu mơ hồ.
 - Handoff có JSON schema.
 - Memory theo project.
-- Model routing theo vai trò và độ khó.
+- Model routing theo vai trò và độ khó. (Theo vai trò đã có: `AGENT_MODELS`. Theo độ khó chưa có.)
 
 ## v1.0 — Dùng ổn định
 

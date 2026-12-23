@@ -11,6 +11,7 @@ from typing import Any
 from .agents import AGENT_BY_ID, agent_tree
 from .config import Settings
 from .provider import ChatResult, ProviderError, build_provider
+from . import routing
 from .retry import retry_delay
 from .snapshots import SnapshotError, WorkspaceSnapshots
 from .store import Store
@@ -222,6 +223,9 @@ class WorkflowManager:
         self.docker_runner = docker_runner
         self.store = Store(settings.database)
         self.provider = build_provider(settings)
+        # agent_id -> (provider, ModelChoice) for agents AGENT_MODELS routes
+        # away from the default provider; the rest use self.provider.
+        self.role_providers = routing.build_roles(settings, AGENT_BY_ID)
         self._cancel_flags: dict[str, threading.Event] = {}
         self._approval_waiters: dict[str, threading.Event] = {}
         self._approval_decisions: dict[str, bool] = {}
@@ -249,6 +253,21 @@ class WorkflowManager:
                 settings.docker_config(), self._db_label, runner=docker_runner
             )
         self._mark_interrupted_runs()
+
+    def _provider_for(self, agent_id: str):
+        role = self.role_providers.get(agent_id)
+        return role[0] if role else self.provider
+
+    def model_label(self, agent_id: str) -> str:
+        """``provider:model`` of the agent, as shown in events and the dashboard."""
+        role = self.role_providers.get(agent_id)
+        if role:
+            return role[1].label()
+        if self.settings.replay_path:
+            return "replay"
+        if self.settings.mock:
+            return "mock"
+        return routing.default_choice(self.settings).label()
 
     def _mark_interrupted_runs(self) -> None:
         """Runs left in progress by a previous server process cannot continue
@@ -525,7 +544,9 @@ class WorkflowManager:
             # checkpoints say is finished.
             statuses = self._initial_statuses(definition, done)
         run["agent_status"] = statuses
+        run["models"] = self._run_models(run["events"], definition)
         run["token_usage"] = self.get_token_usage(run_id, run["events"])
+        run["token_usage"]["by_model"] = token_usage.by_model(run["token_usage"], run["models"])
         run["timing"] = timing.summarize(run["events"])
         run["checkpoints"] = [
             {"step_index": cp["step_index"], "agent_id": cp["agent_id"], "created_at": cp["created_at"]}
@@ -562,6 +583,22 @@ class WorkflowManager:
         run["stuck_after_seconds"] = self.settings.stuck_after_seconds
         run["agents"] = agent_tree()
         return run
+
+    def _run_models(
+        self, events: list[dict[str, Any]], definition: WorkflowDefinition | None
+    ) -> dict[str, str]:
+        """``provider:model`` per agent of the run: what its events recorded,
+        else what the settings would use now."""
+        models: dict[str, str] = {}
+        if definition is not None:
+            models.update({a: self.model_label(a) for a in definition.agent_ids})
+        for event in events:
+            data = event.get("data") or {}
+            if event["type"] == "RUN_STARTED" and isinstance(data.get("models"), dict):
+                models.update(data["models"])
+            elif event["type"] == "AGENT_STARTED" and event.get("agent_id") and data.get("model"):
+                models[event["agent_id"]] = data["model"]
+        return models
 
     def _fix_loop_detail(
         self, definition: WorkflowDefinition | None, events: list[dict[str, Any]]
@@ -820,6 +857,7 @@ class WorkflowManager:
                     data={
                         "provider_mode": self.settings.provider_mode,
                         "model": self.settings.model,
+                        "models": {a: self.model_label(a) for a in workflow.agent_ids},
                         "workflow": workflow.id,
                         "target": target,
                     },
@@ -1086,10 +1124,11 @@ class WorkflowManager:
                 stats["streaming"] = streaming
                 self._touch_activity(run_id, agent_id, chars, streaming)
 
+            provider = self._provider_for(agent_id)
             try:
-                if _accepts_on_activity(self.provider):
-                    return self.provider.chat(messages, tools=tool_schemas, on_activity=on_activity)
-                return self.provider.chat(messages, tools=tool_schemas)
+                if _accepts_on_activity(provider):
+                    return provider.chat(messages, tools=tool_schemas, on_activity=on_activity)
+                return provider.chat(messages, tools=tool_schemas)
             except ProviderError as exc:
                 if not exc.retryable or attempt >= attempts:
                     if exc.retryable and attempts > 1:
@@ -1225,7 +1264,12 @@ class WorkflowManager:
             "AGENT_STARTED",
             stage_title + (f" (fix attempt {fix_number})" if fix_number else ""),
             agent_id=agent_id,
-            data={"parent_id": agent.parent_id, "kind": agent.kind, "fix_attempt": fix_number},
+            data={
+                "parent_id": agent.parent_id,
+                "kind": agent.kind,
+                "fix_attempt": fix_number,
+                "model": self.model_label(agent_id),
+            },
         )
 
         prior = "\n\n".join(
@@ -1316,7 +1360,9 @@ class WorkflowManager:
             recorded = replay.models.get(turn) if replay else None
             if recorded is not None:
                 result = ChatResult(
-                    content=recorded.get("content") or "", tool_calls=recorded.get("tool_calls")
+                    content=recorded.get("content") or "",
+                    tool_calls=recorded.get("tool_calls"),
+                    extra=recorded.get("extra"),
                 )
                 call_usage = recorded.get("usage") or token_usage.empty_usage()
                 step_timing["replayed_model_calls"] += 1
@@ -1336,6 +1382,7 @@ class WorkflowManager:
                         "tool_calls": result.tool_calls,
                         "usage": call_usage,
                         "duration_ms": duration_ms,
+                        "extra": getattr(result, "extra", None),
                     },
                 )
                 call_timing = {
@@ -1353,7 +1400,7 @@ class WorkflowManager:
                     "MODEL_CALL_FINISHED",
                     f"{agent_id}: model call {turn + 1} took {duration_ms / 1000:.1f}s",
                     agent_id=agent_id,
-                    data={**call_timing, "usage": call_usage},
+                    data={**call_timing, "usage": call_usage, "model": self.model_label(agent_id)},
                 )
             agent_usage = self._record_usage(run_id, agent_id, call_usage)
             self._check_token_limit(run_id, agent_id)
@@ -1387,6 +1434,8 @@ class WorkflowManager:
 
             messages.append(
                 {
+                    # Provider fields first, so they never replace the standard ones.
+                    **(getattr(result, "extra", None) or {}),
                     "role": "assistant",
                     "content": result.content or "",
                     "tool_calls": result.tool_calls,

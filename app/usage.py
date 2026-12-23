@@ -128,3 +128,12 @@ def summarize(
     for usage in agents.values():
         merge(total, usage)
     return {"agents": agents, "total": total}
+
+
+def by_model(summary: dict[str, Any], models: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Token usage per ``provider:model``, from a summarize() result."""
+    totals: dict[str, dict[str, Any]] = {}
+    for agent_id, usage in (summary.get("agents") or {}).items():
+        model = models.get(agent_id) or "unknown"
+        merge(totals.setdefault(model, empty_usage()), usage)
+    return totals

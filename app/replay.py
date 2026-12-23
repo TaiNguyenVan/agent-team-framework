@@ -25,6 +25,10 @@ from .provider import ChatResult, ProviderError
 
 CASSETTE_VERSION = 1
 _AGENT_TAG = re.compile(r"\[agent:([a-z0-9-]+)\]")
+# Several RecordingProviders (one per model in AGENT_MODELS) may write the
+# same file: they share its lock and per-agent counters.
+_FILES: dict[str, tuple[threading.Lock, dict[str, int]]] = {}
+_FILES_LOCK = threading.Lock()
 
 
 def agent_of(messages: list[dict[str, Any]]) -> str:
@@ -66,9 +70,12 @@ class RecordingProvider:
         self.inner = inner
         self.path = Path(path)
         self.label = label
-        self._lock = threading.Lock()
-        self._seq: dict[str, int] = {}
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = str(self.path.resolve())
+        with _FILES_LOCK:
+            if key not in _FILES:
+                _FILES[key] = (threading.Lock(), _existing_counts(self.path))
+            self._lock, self._seq = _FILES[key]
 
     def chat(self, messages, tools=None, on_activity=None) -> ChatResult:
         result = _call(self.inner, messages, tools, on_activity)
@@ -81,6 +88,7 @@ class RecordingProvider:
             "content": result.content or "",
             "tool_calls": result.tool_calls,
             "usage": result.usage,
+            "extra": getattr(result, "extra", None),
             "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         with self._lock:
@@ -89,6 +97,20 @@ class RecordingProvider:
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
         return result
+
+
+def _existing_counts(path: Path) -> dict[str, int]:
+    """Answers per agent already in ``path``, so appending keeps ``seq`` going."""
+    try:
+        return {agent: len(entries) for agent, entries in load_cassette(path).items()}
+    except (OSError, ValueError):
+        return {}
+
+
+def forget_recording(path: Path | str) -> None:
+    """Drop the shared counters of ``path`` (after the file is deleted)."""
+    with _FILES_LOCK:
+        _FILES.pop(str(Path(path).resolve()), None)
 
 
 def load_cassette(path: Path | str) -> dict[str, list[dict[str, Any]]]:
@@ -162,4 +184,5 @@ class ReplayProvider:
             content=content,
             tool_calls=entry.get("tool_calls") or None,
             usage=entry.get("usage") or None,
+            extra=entry.get("extra") or None,
         )
