@@ -109,7 +109,8 @@ Liệt kê các workflow mà một run có thể dùng.
       "agents": ["analyzer", "researcher", "architect", "tech-lead", "qa"],
       "result_agent": "qa",
       "read_only": true,
-      "requires_target": true
+      "requires_target": true,
+      "parallel_groups": []
     }
   ]
 }
@@ -488,6 +489,9 @@ http://127.0.0.1:8765/docs/architecture.md
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
 | `MCP_SERVER_STARTED` | Một MCP server vừa khởi động. `data.server`, `data.transport`, `data.tools` |
 | `MCP_SERVER_FAILED` | Một MCP server không khởi động được; bước chạy không có tool của nó. `data.server`, `data.error` |
+| `PARALLEL_STARTED` | Các bước của một nhóm song song bắt đầu cùng lúc. `data.agents`, `data.steps` |
+| `WORKSPACE_LOCK_WAIT` | Run chờ vì run khác đang dùng workspace. `data.holder` (`run_id`, `pid`, `host` của run đang giữ) |
+| `WORKSPACE_LOCK_ACQUIRED` | Workspace đã rảnh, run bắt đầu |
 | `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu), `data.model` là `provider:model` agent dùng |
 | `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.gate` (bước này có được hỏi VERDICT không), `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
 | `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage`, `data.model` |

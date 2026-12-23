@@ -369,7 +369,10 @@ class WorkflowTests(unittest.TestCase):
     def test_approval_with_wrong_run_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            manager = WorkflowManager(self._settings(root, root / "workspace"))
+            from dataclasses import replace
+            # Two writing runs share the workspace: without the lock the
+            # second asks for approval while the first still waits too.
+            manager = WorkflowManager(replace(self._settings(root, root / "workspace"), workspace_lock=False))
             first = manager.create_run("first")["id"]
             second = manager.create_run("second")["id"]
             deadline = time.time() + 10
@@ -3739,3 +3742,249 @@ class WorkflowMcpTests(CrashTestCase):
                 httpd.shutdown()
                 httpd.server_close()
             self.assertEqual(body["servers"][0]["name"], "fake")
+
+
+class ParallelTeam:
+    """Mock team that records which agents work at the same time.
+
+    ``slow`` agents take ``delay`` seconds; ``commands`` agents first ask
+    for a run_command; ``fail`` agents raise ``error``; ``verdicts`` maps an
+    agent to the verdicts it gives on its successive runs.
+    """
+
+    def __init__(self, slow=(), delay=0.3, commands=(), fail=None, error=None, verdicts=None, crash=None):
+        from app.provider import MockProvider
+        self.mock = MockProvider()
+        self.slow, self.delay, self.commands = set(slow), delay, set(commands)
+        self.fail, self.error, self.crash = fail, error, crash
+        self.verdicts = {k: list(v) for k, v in (verdicts or {}).items()}
+        self.lock = threading.Lock()
+        self.active: set[str] = set()
+        self.max_active = 0
+        self.prompts: dict[str, str] = {}
+        self.calls: dict[str, int] = {}
+
+    def chat(self, messages, tools=None, on_activity=None):
+        from app.provider import ChatResult
+        agent = agent_of(messages)
+        with self.lock:
+            self.calls[agent] = self.calls.get(agent, 0) + 1
+            self.prompts[agent] = messages[1]["content"]
+            self.active.add(agent)
+            self.max_active = max(self.max_active, len(self.active))
+        try:
+            if agent in self.slow:
+                time.sleep(self.delay)
+            if agent == self.crash:
+                self.crash = None
+                raise SimulatedCrash()
+            if agent == self.fail:
+                raise self.error
+            if agent in self.commands and not any(m.get("role") == "tool" for m in messages):
+                return ChatResult(content="Running.", tool_calls=[
+                    tool_call(f"c-{agent}", "run_command", {"command": "python --version"})])
+            result = self.mock.chat(messages, tools, on_activity)
+            if agent in self.verdicts and self.verdicts[agent]:
+                verdict = self.verdicts[agent].pop(0)
+                result.content = result.content.replace("VERDICT: PASS", f"VERDICT: {verdict}")
+            return result
+        finally:
+            with self.lock:
+                self.active.discard(agent)
+
+
+class ParallelStepTests(CrashTestCase):
+    def _manager(self, root: Path, team, **extra):
+        (root / "workspace").mkdir(parents=True, exist_ok=True)
+        extra.setdefault("snapshots", False)
+        manager = WorkflowManager(self._settings(root, **extra))
+        manager.provider = team
+        return manager
+
+    def test_groups_run_at_the_same_time_with_the_same_inputs(self):
+        team = ParallelTeam(slow=("researcher", "analyzer", "investigator"))
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), team)
+            started = time.monotonic()
+            detail = wait_for_run(manager, manager.create_run("Add a feature")["id"], timeout=30)
+            elapsed = time.monotonic() - started
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(team.max_active, 3)
+        self.assertLess(elapsed, 0.9 * 3, "the three slow steps ran one after another")
+        # Siblings do not see each other's output; the developer sees all three.
+        self.assertIn("Output from tech-lead", team.prompts["investigator"])
+        self.assertNotIn("Output from researcher", team.prompts["analyzer"])
+        self.assertNotIn("Output from analyzer", team.prompts["investigator"])
+        for agent in ("researcher", "analyzer", "investigator"):
+            self.assertIn(f"Output from {agent}", team.prompts["developer"])
+        groups = [e["data"]["agents"] for e in detail["events"] if e["type"] == "PARALLEL_STARTED"]
+        self.assertEqual(groups, [["researcher", "analyzer", "investigator"],
+                                  ["unit-test", "integration-test", "system-test"]])
+        self.assertEqual(len(detail["checkpoints"]), 13)
+        self.assertEqual(
+            WORKFLOWS["feature"].public_dict()["parallel_groups"],
+            [["researcher", "analyzer", "investigator"], ["unit-test", "integration-test", "system-test"]],
+        )
+
+    def test_parallel_can_be_turned_off(self):
+        team = ParallelTeam(slow=("researcher", "analyzer"), delay=0.05)
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), team, parallel_steps=False)
+            detail = wait_for_run(manager, manager.create_run("Add a feature")["id"], timeout=30)
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(team.max_active, 1)
+        self.assertIn("Output from researcher", team.prompts["analyzer"])
+        self.assertFalse([e for e in detail["events"] if e["type"] == "PARALLEL_STARTED"])
+
+    def test_approvals_of_parallel_steps_wait_together(self):
+        team = ParallelTeam(commands=("unit-test", "integration-test"))
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), team)
+            run_id = manager.create_run("Add a feature")["id"]
+            deadline = time.time() + 20
+            pending = []
+            while time.time() < deadline:
+                detail = manager.get_run_detail(run_id)
+                for approval in detail["approvals"]:
+                    # Approve the developer's write; keep the commands waiting.
+                    if approval["status"] == "pending" and approval["action"] == "write_file":
+                        manager.decide_approval(run_id, approval["id"], "approved")
+                pending = [a for a in detail["approvals"] if a["status"] == "pending" and a["action"] == "run_command"]
+                if len(pending) == 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(pending), 2)
+            self.assertEqual(manager.get_run_detail(run_id)["status"], "waiting_approval")
+            manager.decide_approval(run_id, pending[0]["id"], "rejected")
+            time.sleep(0.3)
+            # The other approval still waits, so the run does too.
+            self.assertEqual(manager.get_run_detail(run_id)["status"], "waiting_approval")
+            manager.decide_approval(run_id, pending[1]["id"], "rejected")
+            detail = wait_for_run(manager, run_id, timeout=20)
+        self.assertEqual(detail["status"], "completed")
+        approvals = {cp["agent_id"] for cp in detail["checkpoints"]}
+        self.assertIn("integration-test", approvals)
+
+    def test_a_failing_step_stops_its_siblings(self):
+        from app.provider import ProviderError
+        team = ParallelTeam(slow=("researcher", "investigator"), delay=2.0,
+                            fail="analyzer", error=ProviderError("bad request", retryable=False))
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), team)
+            started = time.monotonic()
+            detail = wait_for_run(manager, manager.create_run("Add a feature")["id"], timeout=30)
+        self.assertEqual(detail["status"], "failed")
+        self.assertIn("bad request", detail["error"])
+        error = [e for e in detail["events"] if e["type"] == "RUN_ERROR"][-1]
+        self.assertEqual(error["data"]["reason"], "provider_error")
+        self.assertEqual(team.calls.get("developer"), None)
+        self.assertLess(time.monotonic() - started, 6)
+        self.assertTrue(detail["resumable"])
+        # A sibling whose model call was already under way may still finish.
+        self.assertIn(detail["resume_from"], ("researcher", "analyzer"))
+
+    def test_fix_loop_after_a_parallel_test_step_fails(self):
+        team = ParallelTeam(verdicts={"integration-test": ["FAIL", "PASS"]})
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), team)
+            detail = wait_for_run(manager, manager.create_run("Add a feature")["id"], timeout=30)
+        self.assertEqual(detail["status"], "completed")
+        fixes = [e for e in detail["events"] if e["type"] == "FIX_ATTEMPT_STARTED"]
+        self.assertEqual(len(fixes), 1)
+        self.assertEqual(fixes[0]["data"]["failed_agent"], "integration-test")
+        self.assertEqual(team.calls["unit-test"], 2)
+        self.assertEqual(detail["fix_loop"]["attempts"][0]["failed_agent"], "integration-test")
+
+    def test_resume_inside_a_group_reruns_only_the_unfinished_steps(self):
+        team = ParallelTeam(slow=("investigator",), delay=0.3, crash="investigator")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = self._settings(root, snapshots=False)
+            (root / "workspace").mkdir(parents=True)
+            run_id = self._run_until_crash(settings, team, workflow="feature")
+            manager = self._restart(settings, team)
+            detail = manager.get_run_detail(run_id)
+            self.assertEqual(detail["status"], "interrupted")
+            self.assertEqual(detail["resume_from"], "investigator")
+            done = {cp["agent_id"] for cp in detail["checkpoints"]}
+            self.assertTrue({"researcher", "analyzer"} <= done)
+            manager.resume_run(run_id)
+            detail = wait_for_run(manager, run_id, timeout=30)
+        self.assertEqual(detail["status"], "completed")
+        self.assertEqual(team.calls["researcher"], 1)
+        self.assertEqual(team.calls["analyzer"], 1)
+        self.assertEqual(team.calls["investigator"], 2)
+        # The resumed investigator still sees only what came before the group.
+        self.assertNotIn("Output from researcher", team.prompts["investigator"])
+
+
+class WorkspaceLockTests(CrashTestCase):
+    def test_lock_is_exclusive_and_released(self):
+        from app.locks import WorkspaceLock
+        with tempfile.TemporaryDirectory() as tmp:
+            first = WorkspaceLock(Path(tmp) / "ws", directory=Path(tmp) / "locks")
+            second = WorkspaceLock(Path(tmp) / "ws", directory=Path(tmp) / "locks")
+            other = WorkspaceLock(Path(tmp) / "other", directory=Path(tmp) / "locks")
+            self.assertTrue(first.acquire({"run_id": "a"}))
+            self.assertFalse(second.acquire({"run_id": "b"}))
+            self.assertTrue(other.acquire({"run_id": "c"}))
+            self.assertEqual(second.holder()["run_id"], "a")
+            first.release()
+            self.assertTrue(second.acquire({"run_id": "b"}))
+            second.release()
+            other.release()
+
+    def _manager(self, root: Path, name: str):
+        (root / "workspace").mkdir(parents=True, exist_ok=True)
+        manager = WorkflowManager(self._settings(root, database=root / f"{name}.db", snapshots=False))
+        manager.provider = ScriptedDeveloper()
+        return manager
+
+    def test_second_writing_run_waits_for_the_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Two servers (two databases) on one workspace.
+            one, two = self._manager(root, "one"), self._manager(root, "two")
+            first = one.create_run("First", "bugfix")["id"]
+            deadline = time.time() + 10
+            while time.time() < deadline and not one.get_run_detail(first)["approvals"]:
+                time.sleep(0.02)
+            second = two.create_run("Second", "bugfix")["id"]
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                events = [e["type"] for e in two.get_run_detail(second)["events"]]
+                if "WORKSPACE_LOCK_WAIT" in events:
+                    break
+                time.sleep(0.02)
+            detail = two.get_run_detail(second)
+            self.assertEqual(detail["status"], "queued")
+            wait = next(e for e in detail["events"] if e["type"] == "WORKSPACE_LOCK_WAIT")
+            self.assertEqual(wait["data"]["holder"]["run_id"], first)
+            self.assertNotIn("RUN_STARTED", [e["type"] for e in detail["events"]])
+            self.assertEqual(wait_for_run(one, first)["status"], "completed")
+            detail = wait_for_run(two, second)
+            self.assertEqual(detail["status"], "completed")
+            types = [e["type"] for e in detail["events"]]
+            self.assertLess(types.index("WORKSPACE_LOCK_ACQUIRED"), types.index("RUN_STARTED"))
+
+    def test_waiting_run_can_be_cancelled_and_read_only_runs_do_not_wait(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            one, two = self._manager(root, "one"), self._manager(root, "two")
+            first = one.create_run("First", "bugfix")["id"]
+            deadline = time.time() + 10
+            while time.time() < deadline and not one.get_run_detail(first)["approvals"]:
+                time.sleep(0.02)
+            second = two.create_run("Second", "bugfix")["id"]
+            deadline = time.time() + 10
+            while time.time() < deadline and "WORKSPACE_LOCK_WAIT" not in [
+                e["type"] for e in two.get_run_detail(second)["events"]
+            ]:
+                time.sleep(0.02)
+            two.cancel_run(second)
+            self.assertEqual(wait_for_run(two, second, approve=False)["status"], "cancelled")
+            if HAS_GIT:
+                make_git_repo(root / "workspace")
+                review = two.create_run("Review", "code-review", "HEAD~1...HEAD")["id"]
+                self.assertEqual(wait_for_run(two, review, approve=False)["status"], "completed")
+            self.assertEqual(wait_for_run(one, first)["status"], "completed")

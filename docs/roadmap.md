@@ -64,8 +64,8 @@ Còn lại:
 
 - Tự chọn workflow từ nội dung yêu cầu.
 
-- Chạy song song Researcher/Analyzer/Investigator.
-- Chạy song song Unit/Integration/System Test khi độc lập.
+- Chạy song song Researcher/Analyzer/Investigator. (Đã có.)
+- Chạy song song Unit/Integration/System Test khi độc lập. (Đã có, cùng khóa workspace giữa các run.)
 - PO hỏi lại khi yêu cầu mơ hồ.
 - Handoff có JSON schema.
 - Memory theo project.
