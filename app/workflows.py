@@ -22,6 +22,20 @@ class WorkflowStep:
 
 
 @dataclass(frozen=True)
+class FixLoop:
+    """Send the work back to ``fixer`` when a ``gates`` step reports a failure.
+
+    Each gate step is asked to end with ``VERDICT: PASS`` or ``VERDICT: FAIL``
+    (see app/verdicts.py). On FAIL the run goes back to the fixer's step with
+    the failure report, and every step after the fixer runs again, up to
+    ``AGENT_MAX_FIX_ATTEMPTS`` times per run.
+    """
+
+    fixer: str
+    gates: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class WorkflowDefinition:
     id: str
     name: str
@@ -34,6 +48,8 @@ class WorkflowDefinition:
     # Needs a git target such as "main...dev" and a workspace that is the
     # root of a git repository.
     requires_target: bool = False
+    # None: a failed test or QA step does not send the work back.
+    fix_loop: FixLoop | None = None
 
     @property
     def agent_ids(self) -> tuple[str, ...]:
@@ -48,7 +64,28 @@ class WorkflowDefinition:
             "result_agent": self.result_agent,
             "read_only": self.read_only,
             "requires_target": self.requires_target,
+            "fix_loop": (
+                {"fixer": self.fix_loop.fixer, "gates": list(self.fix_loop.gates)}
+                if self.fix_loop else None
+            ),
         }
+
+    def fixer_index(self) -> int | None:
+        if not self.fix_loop:
+            return None
+        return next(
+            (i for i, step in enumerate(self.steps) if step.agent_id == self.fix_loop.fixer), None
+        )
+
+    def is_gate(self, index: int) -> bool:
+        """Whether the step at ``index`` is a gate that can send work back:
+        a gate step that comes after the fixer's step."""
+        fixer = self.fixer_index()
+        return (
+            fixer is not None
+            and index > fixer
+            and self.steps[index].agent_id in self.fix_loop.gates  # type: ignore[union-attr]
+        )
 
 
 def effective_tools(
@@ -67,6 +104,10 @@ FEATURE = WorkflowDefinition(
     name="Feature",
     description="Full team: product, architecture, implementation, testing and QA.",
     result_agent="qa",
+    fix_loop=FixLoop(
+        fixer="developer",
+        gates=("unit-test", "integration-test", "system-test", "tester", "qa"),
+    ),
     steps=(
         WorkflowStep("po", "Define product outcome and acceptance criteria"),
         WorkflowStep("scrum-master", "Create sprint plan and definition of done"),
@@ -89,6 +130,7 @@ BUGFIX = WorkflowDefinition(
     name="Bug fix",
     description="Find the root cause, fix it, and add a regression test.",
     result_agent="qa",
+    fix_loop=FixLoop(fixer="developer", gates=("unit-test", "qa")),
     steps=(
         WorkflowStep(
             "investigator",

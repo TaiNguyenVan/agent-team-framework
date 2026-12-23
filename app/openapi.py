@@ -9,7 +9,7 @@ OPENAPI = {
     "paths": {
         "/health": {
             "get": {
-                "summary": "Health and safe runtime settings, including max_run_tokens, stream, retries and the stuck threshold",
+                "summary": "Health and safe runtime settings, including max_run_tokens, max_tool_steps, max_fix_attempts, stream, retries and the stuck threshold",
                 "responses": {"200": {"description": "Service is running"}},
             }
         },
@@ -70,7 +70,7 @@ OPENAPI = {
         "/api/runs/{run_id}": {
             "get": {
                 "summary": "Get run detail, events, approvals, agent status, token usage, "
-                "timing, checkpoints, resumability and live agent activity",
+                "timing, checkpoints, resumability, fix loop attempts and live agent activity",
                 "parameters": [
                     {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],

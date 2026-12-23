@@ -18,6 +18,7 @@ from .sandbox import DockerSandbox, RunSandbox, database_label
 from .tools import ToolError, ToolExecutor, find_secret_paths, is_valid_git_target
 from . import timing
 from . import usage as token_usage
+from .verdicts import FAIL, VERDICT_INSTRUCTION, parse_verdict
 from .workflows import (
     DEFAULT_WORKFLOW,
     WORKFLOWS,
@@ -44,8 +45,90 @@ RESUME_NOTE = (
 )
 
 
+# Added as a user message before the last model call of a step, which gets
+# no tool calls run: without it the model could ask for a tool on its last
+# call and hand over a half-finished answer that never saw the result.
+FINAL_TURN_NOTE = (
+    "You have used all the tool rounds this stage allows ({rounds}). Do not call any more "
+    "tools: tool calls in this answer will not be run. Write your final handoff now from "
+    "what you already have, and say what you could not finish or check."
+)
+TOOL_LIMIT_NOTE = (
+    "\n\n> Note: this stage reached its tool limit (AGENT_MAX_TOOL_STEPS={rounds}). The model "
+    "asked for {count} more tool call(s) that were not run, so this handoff may be incomplete."
+)
+TOOL_LIMIT_ONLY = (
+    "Stopped after reaching the maximum tool steps ({rounds}) without a final answer. The model "
+    "asked for {count} more tool call(s) that were not run."
+)
+FIX_EVENT = "FIX_ATTEMPT_STARTED"
+REPORT_CHARS = 6000
+
+
 class RunNotResumable(ValueError):
     """The run cannot be resumed now (it is running, completed, or changed)."""
+
+
+class VerificationFailed(RuntimeError):
+    """A test or QA step still reports FAIL and no fix attempts are left."""
+
+    def __init__(self, agent_id: str, attempts: int, max_attempts: int):
+        if max_attempts:
+            message = (
+                f"{agent_id} still reports VERDICT: FAIL after {attempts} fix "
+                f"attempt{'s' if attempts != 1 else ''} (limit {max_attempts})"
+            )
+        else:
+            message = f"{agent_id} reports VERDICT: FAIL (fix attempts are off)"
+        super().__init__(message)
+        self.agent_id = agent_id
+        self.attempts = attempts
+        self.max_attempts = max_attempts
+
+
+def fix_attempts(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The run's fix attempts, oldest first, from its FIX_ATTEMPT_STARTED events."""
+    return [
+        {**event["data"], "created_at": event.get("created_at")}
+        for event in events
+        if event["type"] == FIX_EVENT
+    ]
+
+
+def failure_reason(events: list[dict[str, Any]]) -> str | None:
+    """``data.reason`` of the run's last RUN_ERROR, unless resumed since."""
+    reason = None
+    for event in events:
+        if event["type"] == "RUN_RESUMED":
+            reason = None
+        elif event["type"] == "RUN_ERROR":
+            reason = (event.get("data") or {}).get("reason")
+    return reason
+
+
+def fix_note(attempt: dict[str, Any], agent_id: str, fixer: str) -> str:
+    """Prompt section for a step that runs again during a fix attempt.
+
+    Built only from the attempt's event data, so a resume rebuilds the same
+    prompt and the step's journal still matches.
+    """
+    number, limit = attempt["attempt"], attempt["max_attempts"]
+    failed = attempt["failed_agent"]
+    if agent_id == fixer:
+        return (
+            f"# Fix attempt {number} of {limit}\n"
+            f"{failed} reported VERDICT: FAIL for the current change. Fix the cause of the "
+            "failure with the smallest change, then report the files you changed and why the "
+            "check should pass now.\n\n"
+            f"## Your earlier handoff\n{attempt.get('previous_output') or '(none)'}\n\n"
+            f"## Failure report from {failed}\n{attempt.get('report') or '(empty)'}\n\n"
+        )
+    return (
+        f"# Fix attempt {number} of {limit}\n"
+        f"The Developer has just changed the code to fix the failure that {failed} reported. "
+        "Check the current state again from the start; do not repeat an earlier result "
+        "without new evidence.\n\n"
+    )
 
 
 def _fingerprint(messages: list[dict[str, Any]], tools: tuple[str, ...]) -> str:
@@ -292,6 +375,11 @@ class WorkflowManager:
             raise RunNotResumable(
                 f"only failed, cancelled or interrupted runs can be resumed (status: {run['status']})"
             )
+        events = self.store.list_events(run_id)
+        if failure_reason(events) == "verification_failed":
+            raise RunNotResumable(
+                "the run ended because a check still failed after the fix attempts; start a new run"
+            )
         definition, start_index, context = self._resume_plan(run)
         if definition is None:
             raise RunNotResumable(f"workflow {run.get('workflow')!r} no longer exists")
@@ -311,17 +399,24 @@ class WorkflowManager:
             journal and journal["agent_id"] == step_agent and journal["counts"].get("model_result")
         )
 
-        events = self.store.list_events(run_id)
         with self._lock:
             # Count tokens used so far, so AGENT_MAX_RUN_TOKENS covers the
             # whole run and not only what happens after the resume.
             live = self._agent_usage.get(run_id, {})
-            self._agent_usage[run_id] = {
+            seeded = {
                 agent_id: dict(usage)
                 for agent_id, usage in token_usage.summarize(events, live)["agents"].items()
-                # Replaying the journal adds that step's recorded calls again.
-                if not (replays_usage and agent_id == step_agent)
             }
+            if replays_usage:
+                # Replaying the journal adds that step's recorded calls again,
+                # so keep only what the agent used in earlier, finished runs
+                # of its step (a fix loop can run a step more than once).
+                earlier = token_usage.summarize(events)["agents"].get(step_agent)
+                if earlier:
+                    seeded[step_agent] = dict(earlier)
+                else:
+                    seeded.pop(step_agent, None)
+            self._agent_usage[run_id] = seeded
         expired = self.store.expire_pending_approvals(run_id)
         resumes = sum(1 for event in events if event["type"] == "RUN_RESUMED")
         self.store.update_run(run_id, status="queued", clear_error=True)
@@ -441,7 +536,9 @@ class WorkflowManager:
             and run["status"] in RESUMABLE_STATUSES
             and definition is not None
             and resume_index < len(definition.steps)
+            and failure_reason(run["events"]) != "verification_failed"
         )
+        run["fix_loop"] = self._fix_loop_detail(definition, run["events"])
         run["resume_from"] = (
             definition.steps[resume_index].agent_id if run["resumable"] and definition else None
         )
@@ -465,6 +562,39 @@ class WorkflowManager:
         run["stuck_after_seconds"] = self.settings.stuck_after_seconds
         run["agents"] = agent_tree()
         return run
+
+    def _fix_loop_detail(
+        self, definition: WorkflowDefinition | None, events: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """Fix attempts and each gate's latest verdict, for the dashboard."""
+        if definition is None or definition.fix_loop is None:
+            return None
+        attempts = fix_attempts(events)
+        verdicts: dict[str, dict[str, Any]] = {}
+        for event in events:
+            data = event.get("data") or {}
+            if event["type"] == "AGENT_FINISHED" and event.get("agent_id") in definition.fix_loop.gates:
+                verdicts[event["agent_id"]] = {
+                    "verdict": data.get("verdict"),
+                    "fix_attempt": data.get("fix_attempt", 0),
+                    "at": event.get("created_at"),
+                }
+        return {
+            "fixer": definition.fix_loop.fixer,
+            "gates": list(definition.fix_loop.gates),
+            "max_attempts": attempts[-1]["max_attempts"] if attempts else self.settings.max_fix_attempts,
+            "attempts": [
+                {
+                    "attempt": item["attempt"],
+                    "failed_agent": item["failed_agent"],
+                    "report": item.get("report", "")[:600],
+                    "started_at": item.get("created_at"),
+                }
+                for item in attempts
+            ],
+            "verdicts": verdicts,
+            "failed": failure_reason(events) == "verification_failed",
+        }
 
     def get_activity(self, run_id: str) -> dict[str, dict[str, Any]]:
         """What each working agent is doing and how long since it last got data.
@@ -699,15 +829,22 @@ class WorkflowManager:
             if snapshots and start_index == 0 and not context:
                 self._snapshot(run_id, snapshots, -1, None)
 
-            for index, step in enumerate(workflow.steps):
-                if index < start_index:
-                    continue
+            fixer_index = workflow.fixer_index()
+            # A resumed run continues the fix attempt it was in.
+            attempts = fix_attempts(self.store.list_events(run_id)) if fixer_index is not None else []
+            index = start_index
+            while index < len(workflow.steps):
+                step = workflow.steps[index]
                 if self._is_cancelled(run_id):
                     raise InterruptedError("Run cancelled by user")
                 with self._lock:
                     self._step_approvals[run_id] = []
+                gate = workflow.is_gate(index)
+                current = attempts[-1] if attempts and index >= (fixer_index or 0) else None
                 output, usage = self._run_agent(
-                    run_id, task, context, workflow, step, target, step_index=index
+                    run_id, task, context, workflow, step, target, step_index=index,
+                    gate=gate,
+                    fix=current,
                 )
                 context[step.agent_id] = output
                 with self._lock:
@@ -715,6 +852,23 @@ class WorkflowManager:
                 self.store.save_checkpoint(run_id, index, step.agent_id, output, usage, approvals)
                 if snapshots:
                     self._snapshot(run_id, snapshots, index, step.agent_id)
+                if gate and parse_verdict(output) == FAIL:
+                    limit = attempts[-1]["max_attempts"] if attempts else self.settings.max_fix_attempts
+                    if len(attempts) >= limit:
+                        raise VerificationFailed(step.agent_id, len(attempts), limit)
+                    attempt = self._start_fix_attempt(
+                        run_id, workflow, index, output, context, len(attempts) + 1, limit,
+                        snapshots,
+                    )
+                    attempts.append(attempt)
+                    context = {
+                        s.agent_id: context[s.agent_id]
+                        for s in workflow.steps[:fixer_index]
+                        if s.agent_id in context
+                    }
+                    index = fixer_index  # type: ignore[assignment]
+                    continue
+                index += 1
 
             result = context.get(workflow.result_agent, "")
             self.store.update_run(run_id, status="completed", result=result)
@@ -723,6 +877,24 @@ class WorkflowManager:
                 "RUN_FINISHED",
                 "Run completed",
                 data={"usage": self._run_total_usage(run_id)},
+            )
+        except VerificationFailed as exc:
+            # The failing step finished: its report is the run's result.
+            self.store.update_run(
+                run_id, status="failed", error=str(exc), result=context.get(exc.agent_id, "")
+            )
+            self.store.add_event(
+                run_id,
+                "RUN_ERROR",
+                str(exc),
+                agent_id=exc.agent_id,
+                data={
+                    "usage": self._run_total_usage(run_id),
+                    "reason": "verification_failed",
+                    "failed_agent": exc.agent_id,
+                    "fix_attempts": exc.attempts,
+                    "max_fix_attempts": exc.max_attempts,
+                },
             )
         except TokenLimitExceeded as exc:
             self.store.update_run(run_id, status="failed", error=str(exc))
@@ -761,6 +933,57 @@ class WorkflowManager:
                 for agent_id, status in statuses.items():
                     if status in {"running", "waiting_approval"}:
                         statuses[agent_id] = "stopped"
+
+    def _start_fix_attempt(
+        self,
+        run_id: str,
+        workflow: WorkflowDefinition,
+        gate_index: int,
+        report: str,
+        context: dict[str, str],
+        number: int,
+        limit: int,
+        snapshots: WorkspaceSnapshots | None,
+    ) -> dict[str, Any]:
+        """Record fix attempt ``number`` and send the run back to the fixer.
+
+        The fixer's step and every later one run again, so their checkpoints
+        and journals are deleted in the same transaction as the event that
+        records the attempt (``Store.rewind_for_fix``).
+        """
+        fixer_index = workflow.fixer_index()
+        assert fixer_index is not None
+        fixer = workflow.steps[fixer_index].agent_id
+        failed = workflow.steps[gate_index].agent_id
+        data = {
+            "attempt": number,
+            "max_attempts": limit,
+            "failed_agent": failed,
+            "failed_step": gate_index,
+            "from_step": fixer_index,
+            "report": report[:REPORT_CHARS],
+            "previous_output": context.get(fixer, "")[:REPORT_CHARS],
+        }
+        event = self.store.rewind_for_fix(
+            run_id,
+            fixer_index,
+            FIX_EVENT,
+            f"{failed} reports VERDICT: FAIL; {fixer} fix attempt {number} of {limit}",
+            agent_id=fixer,
+            data=data,
+        )
+        with self._lock:
+            statuses = self._agent_status.get(run_id, {})
+            for later in workflow.steps[fixer_index:]:
+                statuses[later.agent_id] = "idle"
+        if snapshots:
+            # The restore point for the fixer's step is now the workspace as
+            # the failing check left it, not as it was before the first fix.
+            self._snapshot(
+                run_id, snapshots, fixer_index - 1, failed,
+                label=f"before fix attempt {number} (after {failed} failed)",
+            )
+        return {**data, "created_at": event["created_at"]}
 
     def _run_sandbox(self, run_id: str) -> RunSandbox | None:
         """This run's sandbox (created once, started on its first command)."""
@@ -809,10 +1032,17 @@ class WorkflowManager:
         return snapshots
 
     def _snapshot(
-        self, run_id: str, snapshots: WorkspaceSnapshots, step_index: int, agent_id: str | None
+        self,
+        run_id: str,
+        snapshots: WorkspaceSnapshots,
+        step_index: int,
+        agent_id: str | None,
+        label: str | None = None,
     ) -> None:
         """Snapshot the workspace; a failure is reported, never fatal."""
-        label = "before the run" if step_index < 0 else f"after step {step_index} ({agent_id})"
+        label = label or (
+            "before the run" if step_index < 0 else f"after step {step_index} ({agent_id})"
+        )
         try:
             commit = snapshots.snapshot(run_id, f"agent-team run {run_id}: {label}")
         except (SnapshotError, OSError) as exc:
@@ -962,8 +1192,19 @@ class WorkflowManager:
         step: WorkflowStep,
         target: str | None,
         step_index: int = 0,
+        gate: bool = False,
+        fix: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Run one step: call the model and the tools it asks for.
+
+        The step gets at most ``max_tool_steps`` rounds of tool calls. The
+        model call after the last round is told that no more tools will run,
+        and any tool calls it still asks for are not run, so the step's
+        output never stops at a tool call whose result the model did not see.
+
+        ``gate`` asks the step for a final VERDICT line (fix loop); ``fix`` is
+        the fix attempt the step runs in, if any, which adds the failure
+        report (for the fixer) or a note (for the steps after it).
 
         Every model answer, tool call, approval decision and tool result is
         journaled as it happens (see Store.append_journal). If the step's
@@ -978,12 +1219,13 @@ class WorkflowManager:
         stage_title = step.title
         agent = AGENT_BY_ID[agent_id]
         self._set_agent_status(run_id, agent_id, "running")
+        fix_number = fix["attempt"] if fix else 0
         self.store.add_event(
             run_id,
             "AGENT_STARTED",
-            stage_title,
+            stage_title + (f" (fix attempt {fix_number})" if fix_number else ""),
             agent_id=agent_id,
-            data={"parent_id": agent.parent_id, "kind": agent.kind},
+            data={"parent_id": agent.parent_id, "kind": agent.kind, "fix_attempt": fix_number},
         )
 
         prior = "\n\n".join(
@@ -996,8 +1238,10 @@ class WorkflowManager:
             f"# Workflow\n{workflow.name}: {workflow.description}\n\n"
             + (f"# Review target\n{target}\n\n" if target else "")
             + f"# Your stage\n{stage}\n\n"
-            f"# Prior team outputs\n{prior or '(none yet)'}\n\n"
-            "Produce your handoff for the next stage."
+            + (fix_note(fix, agent_id, workflow.fix_loop.fixer) if fix and workflow.fix_loop else "")
+            + f"# Prior team outputs\n{prior or '(none yet)'}\n\n"
+            + (f"# Verdict\n{VERDICT_INSTRUCTION}\n\n" if gate else "")
+            + "Produce your handoff for the next stage."
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": agent.system_prompt},
@@ -1058,9 +1302,17 @@ class WorkflowManager:
         agent_usage = token_usage.empty_usage()
         step_started = time.monotonic()
         step_timing = timing.empty_timing()
-        for turn in range(self.settings.max_tool_steps + 1):
+        last_turn = self.settings.max_tool_steps
+        skipped_calls = 0
+        for turn in range(last_turn + 1):
             if self._is_cancelled(run_id):
                 raise InterruptedError("Run cancelled by user")
+            if turn == last_turn and tool_schemas:
+                # Tools stay in the request: some endpoints refuse earlier
+                # tool calls in the history without them.
+                messages.append(
+                    {"role": "user", "content": FINAL_TURN_NOTE.format(rounds=last_turn)}
+                )
             recorded = replay.models.get(turn) if replay else None
             if recorded is not None:
                 result = ChatResult(
@@ -1108,6 +1360,29 @@ class WorkflowManager:
             if result.content:
                 final_content = result.content
             if not result.tool_calls:
+                break
+            if turn == last_turn:
+                # Its results could never reach the model, so nothing runs.
+                skipped_calls = len(result.tool_calls)
+                names = [c.get("function", {}).get("name", "") for c in result.tool_calls]
+                self.store.add_event(
+                    run_id,
+                    "TOOL_CALLS_SKIPPED",
+                    f"{agent_id} reached the tool limit ({last_turn} rounds); "
+                    f"{skipped_calls} tool call(s) not run: {', '.join(names)}",
+                    agent_id=agent_id,
+                    data={"tools": names, "max_tool_steps": last_turn, "turn": turn},
+                )
+                if result.content:
+                    final_content = result.content.rstrip() + TOOL_LIMIT_NOTE.format(
+                        rounds=last_turn, count=skipped_calls
+                    )
+                elif final_content:
+                    final_content = final_content.rstrip() + TOOL_LIMIT_NOTE.format(
+                        rounds=last_turn, count=skipped_calls
+                    )
+                else:
+                    final_content = TOOL_LIMIT_ONLY.format(rounds=last_turn, count=skipped_calls)
                 break
 
             messages.append(
@@ -1212,9 +1487,8 @@ class WorkflowManager:
                         "content": tool_output,
                     }
                 )
-        else:
-            final_content = final_content or "Stopped after reaching the maximum tool steps."
 
+        verdict = parse_verdict(final_content) if gate else None
         self._set_agent_status(run_id, agent_id, "done")
         self._clear_activity(run_id, agent_id)
         self.store.add_event(
@@ -1226,6 +1500,9 @@ class WorkflowManager:
                 "output": final_content,
                 "usage": agent_usage,
                 "timing": {**step_timing, "wall_ms": _ms(time.monotonic() - step_started)},
+                "fix_attempt": fix_number,
+                "verdict": verdict,
+                "tool_calls_skipped": skipped_calls,
             },
         )
         return final_content, agent_usage

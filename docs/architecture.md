@@ -149,6 +149,21 @@ Lý do chạy tuần tự:
 
 Các stage độc lập như Researcher/Analyzer/Investigator hoặc ba nhánh test có thể chạy song song ở version sau.
 
+### Vòng sửa lỗi
+
+Workflow có `fix_loop` (`FixLoop` trong `app/workflows.py`): `feature` (gate là Unit Test, Integration Test, System Test, Tester, QA) và `bugfix` (Unit Test, QA). `code-review` không có, vì `REQUEST CHANGES` ở đó là kết luận review chứ không phải lỗi để Developer sửa.
+
+1. Prompt của gate có thêm phần `# Verdict`: kết thúc bằng `VERDICT: PASS` hoặc `VERDICT: FAIL`. `app/verdicts.py` đọc dòng `VERDICT` cuối; không có thì xem `NO-GO` / `GO` / `GO WITH RISKS` ở 5 dòng cuối; không có gì thì không có verdict, tính như PASS.
+2. Gate báo FAIL và còn lượt (`AGENT_MAX_FIX_ATTEMPTS`): `Store.rewind_for_fix` xóa checkpoint, nhật ký bước và bản ghi snapshot từ bước Developer trở đi, và ghi event `FIX_ATTEMPT_STARTED` (lần thứ mấy, gate nào, báo cáo lỗi, handoff cũ của Developer) trong cùng một transaction. Snapshot của bước ngay trước Developer được thay bằng trạng thái workspace lúc gate báo FAIL, để "khôi phục workspace" khi Resume không xóa mất lần sửa trước.
+3. Developer chạy lại, prompt có `# Fix attempt N of M` với báo cáo lỗi và handoff cũ. Các bước sau Developer chạy lại với ghi chú đây là lần kiểm tra sau lần sửa N. Output cũ của các bước này không được gửi tiếp.
+4. Hết lượt mà vẫn FAIL: run `failed`, `RUN_ERROR` với `data.reason` `verification_failed`, `result` là báo cáo của gate. Run này không Resume được.
+
+Prompt của lần sửa chỉ dựng từ dữ liệu trong event, nên khi server chết giữa một lần sửa, Resume dựng lại đúng prompt đó, nhật ký bước vẫn khớp và lần sửa chạy tiếp chứ không tính thêm lần mới.
+
+### Vòng tool của một bước
+
+Một bước được tối đa `AGENT_MAX_TOOL_STEPS` vòng tool. Lần gọi model sau vòng cuối có thêm một tin nhắn nói rằng không còn vòng tool nào, hãy viết handoff từ những gì đã có; tool vẫn được gửi kèm (một số endpoint từ chối lịch sử có tool call mà không có định nghĩa tool). Nếu model vẫn gọi tool, các tool đó không chạy (`TOOL_CALLS_SKIPPED`) và handoff được thêm ghi chú là có thể chưa xong. Trước đây tool ở vòng cuối vẫn chạy nhưng model không bao giờ thấy kết quả, nên câu trả lời dở dang ("để tôi xem file X") bị chuyển cho agent sau như một handoff.
+
 ## 6. Dữ liệu và trạng thái
 
 SQLite lưu ba nhóm dữ liệu:
@@ -213,6 +228,7 @@ Event nội bộ v0.1 dùng các type dễ hiểu:
 
 - `RUN_STARTED`, `RUN_FINISHED`, `RUN_ERROR`, `RUN_CANCELLED`, `RUN_INTERRUPTED`, `RUN_RESUMED`, `AUTO_RESUME_SKIPPED`
 - `MODEL_CALL_RETRY`, `STEP_REPLAY`, `STEP_JOURNAL_DISCARDED`, `TOOL_CALL_REPLAYED`, `APPROVAL_REUSED`
+- `FIX_ATTEMPT_STARTED`, `TOOL_CALLS_SKIPPED`
 - `WORKSPACE_SNAPSHOT_SKIPPED`, `WORKSPACE_SNAPSHOT_FAILED`, `WORKSPACE_RESTORED`
 - `AGENT_STARTED`, `AGENT_FINISHED`, `MODEL_CALL_FINISHED`
 - `TOOL_CALL_STARTED`, `TOOL_CALL_FINISHED`, `TOOL_CALL_ERROR`

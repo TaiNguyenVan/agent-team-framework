@@ -37,6 +37,8 @@ Response mẫu:
   "api_key_configured": false,
   "workspace": "workspace-demo",
   "max_run_tokens": 0,
+  "max_tool_steps": 8,
+  "max_fix_attempts": 3,
   "stream": true,
   "request_timeout_seconds": 180,
   "max_retries": 3,
@@ -163,7 +165,7 @@ Các trường chính:
 | `id` | Mã run |
 | `task` | Yêu cầu ban đầu |
 | `status` | `queued`, `running`, `waiting_approval`, `completed`, `failed`, `cancelled`, `interrupted` (server dừng khi run đang chạy) |
-| `result` | Output QA cuối cùng khi hoàn thành |
+| `result` | Output QA cuối cùng khi hoàn thành. Khi run dừng vì test/QA vẫn FAIL sau mọi lần sửa, đây là báo cáo của bước báo FAIL |
 | `error` | Lỗi nếu run thất bại/bị hủy |
 | `events` | Toàn bộ event theo thứ tự |
 | `approvals` | Toàn bộ approval của run. `payload` là tham số của tool; với `run_command` có thêm `sandbox` (`docker` hoặc `host`) cho biết lệnh sẽ chạy ở đâu, với `write_file` có thêm `diff` (xem bên dưới). Lệnh bị danh sách lệnh chặn và đường dẫn ghi bị từ chối không tạo approval |
@@ -172,7 +174,8 @@ Các trường chính:
 | `token_usage` | Số token theo từng agent và tổng của run, xem bên dưới |
 | `timing` | Thời gian gọi model và tool theo từng agent, tổng của run và các lần gọi chậm nhất, xem bên dưới |
 | `checkpoints` | Các bước đã xong: `step_index`, `agent_id`, `created_at` |
-| `resumable` | `true` nếu run có thể Resume ngay |
+| `resumable` | `true` nếu run có thể Resume ngay. Run dừng vì vẫn FAIL sau mọi lần sửa thì không Resume được |
+| `fix_loop` | Vòng sửa lỗi của workflow, hoặc `null` nếu workflow không có (ví dụ `code-review`), xem bên dưới |
 | `resume_from` | Agent mà Resume sẽ chạy tiếp, hoặc `null` |
 | `journal` | Khi run Resume được và bước dở có nhật ký: `step_index`, `agent_id`, `counts` (số mục theo loại, ví dụ `model_result`, `tool_result`). Không thì `null` |
 | `snapshots` | Snapshot git của workspace: `step_index` (-1 là trước run), `agent_id`, `commit_sha`, `created_at` |
@@ -263,6 +266,32 @@ Trước khi hỏi duyệt `write_file`, đường dẫn được kiểm tra (tr
 - `step_ms` là thời gian thực của lần chạy cuối của bước, từ `AGENT_STARTED` tới `AGENT_FINISHED`, gồm cả chờ duyệt; `null` khi bước chưa xong.
 - `slowest` có tối đa 10 lần gọi, lâu nhất trước.
 - Tổng được tính từ event `MODEL_CALL_FINISHED`, `TOOL_CALL_FINISHED` và `TOOL_CALL_ERROR`, nên vẫn còn sau khi restart và tính cả thời gian đã chạy trước một lần Resume. Lần gọi được dùng lại từ nhật ký bước không tạo event mới, nên không bị tính hai lần.
+
+### Fix loop
+
+Workflow `feature` và `bugfix` có vòng sửa lỗi. Các bước test và QA sau Developer (bước "gate") được yêu cầu kết thúc bằng dòng `VERDICT: PASS` hoặc `VERDICT: FAIL`. Không có dòng đó thì `NO-GO` ở cuối câu trả lời tính là FAIL, `GO` và `GO WITH RISKS` là PASS; không có gì cả thì tính là PASS như trước đây.
+
+Khi một gate báo FAIL và còn lượt sửa (`AGENT_MAX_FIX_ATTEMPTS`, mặc định 3), run quay lại bước Developer: Developer nhận báo cáo lỗi và handoff cũ của mình, rồi mọi bước sau Developer chạy lại. Hết lượt mà vẫn FAIL thì run dừng với `status` `failed`, `RUN_ERROR` có `data.reason` là `verification_failed`.
+
+```json
+{
+  "fixer": "developer",
+  "gates": ["unit-test", "qa"],
+  "max_attempts": 3,
+  "attempts": [
+    {"attempt": 1, "failed_agent": "unit-test", "report": "test_greet failed ... VERDICT: FAIL", "started_at": "2026-12-23T10:00:05+00:00"}
+  ],
+  "verdicts": {
+    "unit-test": {"verdict": "pass", "fix_attempt": 1, "at": "2026-12-23T10:01:10+00:00"}
+  },
+  "failed": false
+}
+```
+
+- `attempts` là các lần sửa, cũ trước; `report` chỉ có 600 ký tự đầu (bản đầy đủ tới 6.000 ký tự nằm trong event `FIX_ATTEMPT_STARTED`).
+- `verdicts` là kết quả mới nhất của từng gate: `pass`, `fail` hoặc `null` (không có verdict); `fix_attempt` là lần sửa mà gate đó chạy sau (0 là lần đầu).
+- `failed` là `true` khi run đã dừng vì hết lượt sửa.
+- Token và thời gian của mọi lần chạy một bước đều được cộng vào `token_usage` và `timing`.
 
 ### Activity
 
@@ -386,7 +415,9 @@ Content-Type: application/json
 - Token đã dùng trước đó vẫn được tính vào `AGENT_MAX_RUN_TOKENS`. Run dừng vì chạm giới hạn này sẽ dừng lại ngay nếu Resume mà không tăng giới hạn.
 - Có event `RUN_RESUMED` với `data.from_step`, `data.reused_agents`, `data.resume_count`, `data.auto` (tự Resume khi khởi động), `data.restored_workspace` và `data.journal` (số mục nhật ký theo loại).
 
-Response `200`: run detail. `400` nếu `restore_workspace` không phải boolean. `404` nếu không có run. `409` nếu run đang chạy, đã `completed`, workflow của nó không còn, mọi bước đã xong, hoặc không khôi phục được workspace.
+- Run đang ở giữa một lần sửa thì chạy tiếp lần sửa đó, không tính thêm lần sửa mới.
+
+Response `200`: run detail. `400` nếu `restore_workspace` không phải boolean. `404` nếu không có run. `409` nếu run đang chạy, đã `completed`, workflow của nó không còn, mọi bước đã xong, đã dừng vì vẫn FAIL sau mọi lần sửa, hoặc không khôi phục được workspace.
 
 ## GET /openapi.json
 
@@ -410,7 +441,9 @@ http://127.0.0.1:8765/docs/architecture.md
 |---|---|
 | `RUN_STARTED` | Run bắt đầu |
 | `RUN_FINISHED` | Run hoàn thành, `data.usage` chứa tổng token của run |
-| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn. Khi lỗi từ model, `data.reason` là `provider_error`, kèm `data.retryable` và `data.status` (mã HTTP nếu có) |
+| `RUN_ERROR` | Run lỗi, `data.usage` chứa tổng token tới lúc lỗi. Khi run dừng vì chạm `AGENT_MAX_RUN_TOKENS`, `data.reason` là `token_limit` và `data.max_run_tokens` là giới hạn. Khi lỗi từ model, `data.reason` là `provider_error`, kèm `data.retryable` và `data.status` (mã HTTP nếu có). Khi test/QA vẫn FAIL sau mọi lần sửa, `data.reason` là `verification_failed`, kèm `data.failed_agent`, `data.fix_attempts`, `data.max_fix_attempts` |
+| `FIX_ATTEMPT_STARTED` | Một gate báo FAIL, run quay lại Developer. `data.attempt`, `data.max_attempts`, `data.failed_agent`, `data.failed_step`, `data.from_step`, `data.report`, `data.previous_output` |
+| `TOOL_CALLS_SKIPPED` | Lần gọi model cuối của bước (sau vòng tool thứ `AGENT_MAX_TOOL_STEPS`) vẫn gọi tool; các tool đó không chạy. `data.tools`, `data.max_tool_steps`, `data.turn` |
 | `RUN_INTERRUPTED` | Server khởi động lại thấy run còn dở, chuyển nó sang `interrupted`. `data.previous_status`, `data.expired_approvals` |
 | `RUN_RESUMED` | Run được Resume, xem `POST /api/runs/{run_id}/resume` |
 | `AUTO_RESUME_SKIPPED` | `AGENT_AUTO_RESUME` bật nhưng run không được tự Resume. `data.reason` |
@@ -427,8 +460,8 @@ http://127.0.0.1:8765/docs/architecture.md
 | `MODEL_CALL_RETRY` | Gọi model lỗi tạm thời, sẽ thử lại. `data.attempt`, `data.max_attempts`, `data.delay_seconds`, `data.error`, `data.status`, `data.retry_after` |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
-| `AGENT_STARTED` | Agent bắt đầu stage |
-| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls` |
+| `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu) |
+| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
 | `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage` |
 | `TOOL_CALL_STARTED` | Agent gọi tool |
 | `TOOL_CALL_FINISHED` | Tool chạy xong. `data.duration_ms` (không gồm chờ duyệt), `data.approval_wait_ms` (`null` nếu tool không cần duyệt), `data.turn` |

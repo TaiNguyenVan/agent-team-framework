@@ -36,6 +36,9 @@ DASHBOARD_HTML = r'''<!doctype html>
     .diff .add { color:var(--green); } .diff .del { color:var(--red); } .diff .hunk { color:var(--purple); } .diff .meta { color:var(--muted); }
     .timing { color:#8fb8dd; font-size:12px; margin-top:4px; }
     .slowest { margin:4px 0 0; padding-left:16px; color:#8fb8dd; font-size:12px; }
+    .verdict { font-size:12px; margin-top:4px; } .verdict.pass{color:var(--green)} .verdict.fail{color:var(--red); font-weight:bold}
+    .fixloop { border:1px dashed var(--orange); padding:8px; margin:8px 0; }
+    .fixloop ol { margin:4px 0 0; padding-left:18px; } .fixloop li { margin:0 0 4px; white-space:pre-wrap; word-break:break-word; }
     @media (max-width:1100px){ main{grid-template-columns:260px minmax(0,1fr);} #right{grid-column:1/-1;} }
   </style>
 </head>
@@ -62,6 +65,7 @@ DASHBOARD_HTML = r'''<!doctype html>
     <div id="runs" class="runs muted">Chưa có run.</div>
     <h2>Run</h2>
     <div id="runInfo" class="muted">Chưa có run.</div>
+    <div id="fixLoop"></div>
     <div id="resumeBox"></div>
     <div id="approvals"></div>
   </section>
@@ -77,6 +81,7 @@ DASHBOARD_HTML = r'''<!doctype html>
 <script>
 let currentRunId = null;
 let shownApprovals = null;
+let shownFixLoop = null;
 let timer = null;
 const FINAL = ['completed','failed','cancelled','interrupted'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -183,13 +188,32 @@ function activityHtml(act, stuckAfter){
   if (act.stuck) return `<div class="activity stuck">CÓ THỂ BỊ TREO: không nhận được dữ liệu từ model ${secs(act.seconds_since_activity)} (ngưỡng ${secs(stuckAfter)})${act.streaming===false?'. Streaming đang tắt nên câu trả lời dài cũng trông như vậy.':''}</div>`;
   return `<div class="activity">${what}${last}</div>`;
 }
-function agentHtml(a, statuses, sub=false, usage={}, activity={}, stuckAfter=0, times={}){
-  const st = statuses[a.id] || 'idle';
-  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}${timingHtml(times[a.id])}</div>`;
+function verdictHtml(id, fix){
+  if (!fix) return '';
+  const n = (fix.attempts || []).length;
+  if (id === fix.fixer && n) return `<div class="verdict">lần sửa ${n}/${fix.max_attempts}</div>`;
+  const v = (fix.verdicts || {})[id];
+  if (!v || !v.verdict) return '';
+  const when = v.fix_attempt ? ` · sau lần sửa ${v.fix_attempt}` : '';
+  return `<div class="verdict ${esc(v.verdict)}">VERDICT: ${v.verdict === 'fail' ? 'FAIL' : 'PASS'}${when}</div>`;
 }
-function renderTree(tree, statuses, usage={}, activity={}, stuckAfter=0, times={}){
+function fixLoopHtml(fix){
+  if (!fix) return '';
+  const list = fix.attempts || [];
+  if (!list.length && !fix.failed) return '';
+  const head = fix.failed
+    ? `<span style="color:var(--red)">${list.length ? `Vẫn không đạt sau ${list.length} lần sửa (giới hạn ${fix.max_attempts}).` : 'Không đạt; vòng sửa lỗi đang tắt (AGENT_MAX_FIX_ATTEMPTS=0).'}</span>`
+    : `<span class="orange">Vòng sửa lỗi: ${list.length}/${fix.max_attempts} lần</span>`;
+  const items = list.map(a => `<li>Lần ${a.attempt}: ${esc(a.failed_agent)} báo FAIL → ${esc(fix.fixer)} sửa lại<details><summary class="muted">Báo cáo lỗi</summary>${esc(a.report)}</details></li>`).join('');
+  return `<div class="fixloop">${head}${items?`<ol>${items}</ol>`:''}</div>`;
+}
+function agentHtml(a, statuses, sub=false, usage={}, activity={}, stuckAfter=0, times={}, fix=null){
+  const st = statuses[a.id] || 'idle';
+  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${verdictHtml(a.id, fix)}${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}${timingHtml(times[a.id])}</div>`;
+}
+function renderTree(tree, statuses, usage={}, activity={}, stuckAfter=0, times={}, fix=null){
   agentsCache = tree;
-  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage,activity,stuckAfter,times) + p.subagents.map(s=>agentHtml(s,statuses,true,usage,activity,stuckAfter,times)).join('')).join('');
+  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage,activity,stuckAfter,times,fix) + p.subagents.map(s=>agentHtml(s,statuses,true,usage,activity,stuckAfter,times,fix)).join('')).join('');
 }
 async function createRun(){
   const task = document.getElementById('task').value;
@@ -228,8 +252,12 @@ async function poll(){
   const usage = run.token_usage || {agents:{}, total:null};
   const times = run.timing || {agents:{}, total:null, slowest:[]};
   document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + tokensHtml(usage.total, true) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  // Redrawn only when it changes, so an opened failure report stays open.
+  const fix = run.fix_loop;
+  const fixKey = currentRunId + ':' + (fix ? `${(fix.attempts||[]).length}:${fix.failed}` : '');
+  if (fixKey !== shownFixLoop) { shownFixLoop = fixKey; document.getElementById('fixLoop').innerHTML = fixLoopHtml(fix); }
   const activity = run.activity || {};
-  renderTree(run.agents, run.agent_status || {}, usage.agents || {}, activity, run.stuck_after_seconds, times.agents || {});
+  renderTree(run.agents, run.agent_status || {}, usage.agents || {}, activity, run.stuck_after_seconds, times.agents || {}, run.fix_loop);
   const stuck = Object.entries(activity).filter(([,a])=>a.stuck).map(([id])=>id);
   if (stuck.length) document.getElementById('runInfo').innerHTML += `<br><span style="color:var(--red)">Có thể bị treo: ${esc(stuck.join(', '))}</span>`;
   const done = (run.checkpoints||[]).length;

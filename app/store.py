@@ -357,6 +357,47 @@ class Store:
                 ),
             )
 
+    def rewind_for_fix(
+        self,
+        run_id: str,
+        from_step: int,
+        event_type: str,
+        message: str,
+        *,
+        agent_id: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict:
+        """Go back to ``from_step`` for a fix attempt, in one transaction:
+        delete the checkpoints, journals and snapshot records of that step and
+        every later one, and add the event that records the attempt. A crash
+        therefore leaves either the old checkpoints or the attempt, never a
+        mix, and a resume continues the attempt."""
+        now = utc_now()
+        payload = data or {}
+        with self._connection() as conn:
+            for table in ("checkpoints", "step_journal", "snapshots"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE run_id = ? AND step_index >= ?",
+                    (run_id, from_step),
+                )
+            cursor = conn.execute(
+                """
+                INSERT INTO events(run_id, type, agent_id, message, data_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, event_type, agent_id, message, json.dumps(payload), now),
+            )
+            event_id = cursor.lastrowid
+        return {
+            "id": event_id,
+            "run_id": run_id,
+            "type": event_type,
+            "agent_id": agent_id,
+            "message": message,
+            "data": payload,
+            "created_at": now,
+        }
+
     def list_checkpoints(self, run_id: str) -> list[dict]:
         with self._connection() as conn:
             rows = conn.execute(
