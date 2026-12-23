@@ -3062,6 +3062,78 @@ class EvalTests(unittest.TestCase):
         self.assertIn("missing: qa", criterion["detail"])
         self.assertEqual(self.evals.summarize([result])["verdict_line_rate"], 0.5)
 
+    def test_record_routes_agents_like_agent_models(self):
+        from app.routing import ModelChoice
+
+        class Counting(self.Mock):
+            def __init__(self):
+                super().__init__()
+                self.agents = []
+
+            def chat(self, messages, tools=None, on_activity=None):
+                self.agents.append(messages[0]["content"])
+                return super().chat(messages, tools, on_activity)
+
+        cheap = Counting()
+        choice = ModelChoice("mock", "cheap")
+        roles = {"po": (cheap, choice), "scrum-master": (cheap, choice)}
+        case = self.cases["feature-greeting"]
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "rec.jsonl"
+            recorded = self.evals.record_case(case, self.Mock(), cassette, "default", role_providers=roles)
+            lines = [json.loads(line) for line in cassette.read_text(encoding="utf-8").splitlines()]
+            replayed = self.evals.replay_case(case, cassette)
+        self.assertTrue(cheap.agents)
+        self.assertTrue(all("[agent:po]" in s or "[agent:scrum-master]" in s for s in cheap.agents))
+        models = {line["agent"]: line["model"] for line in lines}
+        self.assertEqual(models["po"], "mock:cheap")
+        self.assertEqual(models["scrum-master"], "mock:cheap")
+        self.assertEqual(models["developer"], "default")
+        self.assertEqual(recorded["models"], ["default", "mock:cheap"])
+        self.assertEqual(replayed["models"], ["default", "mock:cheap"])
+        self.assertEqual(recorded["criteria"], replayed["criteria"])
+        self.assertEqual(replayed["drift"], 0)
+
+    def test_record_command_passes_agent_models(self):
+        from app.routing import ModelChoice
+
+        keys = ("AGENT_MOCK", "AI_PROVIDER", "AGENT_MODELS", "AI_BASE_URL", "AI_API_KEY", "AI_MODEL",
+                "COMPANY_AI_BASE_URL", "COMPANY_AI_API_KEY", "COMPANY_AI_MODEL", "AGENT_RECORD", "AGENT_REPLAY")
+        env = {k: v for k, v in os.environ.items() if k not in keys}
+        env.update(AI_BASE_URL="http://127.0.0.1:9/v1", AI_API_KEY="sk-test", AI_MODEL="big",
+                   AGENT_MODELS="po=cheap")
+        seen = []
+
+        class Stop(Exception):
+            pass
+
+        def fake_record(case, provider, target, label, settings=None, role_providers=None):
+            seen.append(role_providers)
+            raise Stop
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(self.evals, "record_case", fake_record), \
+                tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(Stop):
+                self.evals.main(["--record", "x", "--recordings", tmp, "--case", "feature-greeting"])
+        self.assertEqual(set(seen[0]), {"po"})
+        self.assertEqual(seen[0]["po"][1], ModelChoice("openai", "cheap"))
+
+    def test_json_files_with_a_bom_are_read(self):
+        from app.replay import load_cassette
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.cases["bugfix-average"].path
+            case_file = Path(tmp) / "bugfix-average.json"
+            case_file.write_bytes(b"\xef\xbb\xbf" + source.read_bytes())
+            self.assertEqual(self.evals.Case.load(case_file).id, "bugfix-average")
+            cassette = Path(tmp) / "rec.jsonl"
+            cassette.write_bytes(b"\xef\xbb\xbf" + (self.evals.DEFAULT_RECORDINGS / "mock" / "bugfix-average.jsonl").read_bytes())
+            self.assertIn("investigator", load_cassette(cassette))
+            case_file.write_bytes(source.read_text(encoding="utf-8").encode("utf-16"))
+            with self.assertRaisesRegex(ValueError, "UTF-8"):
+                self.evals.Case.load(case_file)
+
     def test_replay_without_an_answer_fails_the_run(self):
         case = self.cases["bugfix-average"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -3522,6 +3594,20 @@ class McpClientTests(unittest.TestCase):
             path.write_text("{not json", encoding="utf-8")
             with self.assertRaises(ValueError):
                 load_config(path)
+
+    def test_config_with_a_bom_or_utf16_is_handled(self):
+        from app.mcp import load_config
+        with self._tmpdir() as tmp:
+            path = Path(tmp) / "mcp.json"
+            text = json.dumps({"mcpServers": {"x": {"command": "a", "agents": ["researcher"]}}})
+            # What Windows PowerShell 5.1 writes with Set-Content -Encoding utf8.
+            path.write_bytes(b"\xef\xbb\xbf" + text.encode("utf-8"))
+            servers = load_config(path, AGENT_BY_ID)
+            self.assertEqual([s.name for s in servers], ["x"])
+            # What Out-File writes by default.
+            path.write_bytes(text.encode("utf-16"))
+            with self.assertRaisesRegex(ValueError, "save it as UTF-8"):
+                load_config(path, AGENT_BY_ID)
 
     def test_tool_names(self):
         from app.mcp import tool_name

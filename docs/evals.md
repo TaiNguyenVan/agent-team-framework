@@ -16,7 +16,7 @@ py -3 -m app.evals
 py -3 -m app.evals --label deepseek-coder-v1 --case bugfix-average --json report.json --fail-under 0.8
 ```
 
-Ghi lại tốn token thật: mỗi case là một run đầy đủ. Label nên nói rõ model và phiên bản prompt, ví dụ `qwen2.5-coder-prompt2`. Ghi một label mới mỗi khi đổi model hoặc prompt rồi so với label cũ.
+Ghi lại tốn token thật: mỗi case là một run đầy đủ. Khi có `AGENT_MODELS`, agent nào được chuyển sang model khác thì được ghi bằng model đó, và dòng của nó trong recording ghi `provider:model`; các agent còn lại dùng model mặc định. Label nên nói rõ model và phiên bản prompt, ví dụ `qwen2.5-coder-prompt2`. Ghi một label mới mỗi khi đổi model hoặc prompt rồi so với label cũ.
 
 Báo cáo cho mỗi label:
 
