@@ -461,7 +461,7 @@ http://127.0.0.1:8765/docs/architecture.md
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
 | `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu) |
-| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
+| `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.gate` (bước này có được hỏi VERDICT không), `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
 | `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage` |
 | `TOOL_CALL_STARTED` | Agent gọi tool |
 | `TOOL_CALL_FINISHED` | Tool chạy xong. `data.duration_ms` (không gồm chờ duyệt), `data.approval_wait_ms` (`null` nếu tool không cần duyệt), `data.turn` |

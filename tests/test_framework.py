@@ -3001,3 +3001,149 @@ class LastToolRoundTests(CrashTestCase):
             self.assertEqual(len(team.requests), 1)
             self.assertFalse([e for e in detail["events"] if e["type"] == "TOOL_CALL_STARTED"])
             self.assertEqual(detail["approvals"], [])
+
+
+class EvalTests(unittest.TestCase):
+    """Quality eval: recordings, replay and scoring (app/evals.py, app/replay.py)."""
+
+    def setUp(self):
+        from app import evals
+        from app.provider import MockProvider
+        self.evals = evals
+        self.Mock = MockProvider
+        self.cases = {c.id: c for c in evals.load_cases(evals.DEFAULT_CASES)}
+
+    def test_committed_recordings_replay_and_score(self):
+        report = self.evals.evaluate(
+            list(self.cases.values()), self.evals.DEFAULT_RECORDINGS, labels=["mock"]
+        )
+        summary = report["labels"]["mock"]["summary"]
+        self.assertEqual(summary["cases"], 3)
+        # The mock does not do the real work: it answers in every step, writes
+        # a demo file and always passes. Those criteria fail; the rest pass.
+        self.assertEqual((summary["criteria_passed"], summary["criteria_total"]), (10, 18))
+        self.assertEqual(summary["verdict_line_rate"], 1.0)
+        for result in report["labels"]["mock"]["results"]:
+            self.assertEqual(result["status"], "completed", result)
+            self.assertEqual(result["unused_answers"], 0, result)
+
+    def test_record_then_replay_gives_the_same_run(self):
+        case = self.cases["feature-greeting"]
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "rec.jsonl"
+            recorded = self.evals.record_case(case, self.Mock(), cassette, "mock")
+            replayed = self.evals.replay_case(case, cassette)
+        self.assertEqual(recorded["criteria"], replayed["criteria"])
+        self.assertEqual(recorded["tokens"], replayed["tokens"])
+        self.assertEqual(replayed["drift"], 0)
+        self.assertEqual(replayed["unused_answers"], 0)
+
+    def test_missing_verdict_line_is_reported(self):
+        from app.replay import RecordingProvider
+
+        class ForgetsVerdict(self.Mock):
+            def chat(self, messages, tools=None, on_activity=None):
+                result = super().chat(messages, tools, on_activity)
+                if "[agent:qa]" in messages[0]["content"]:
+                    result.content = result.content.replace("VERDICT: PASS", "Looks fine.")
+                return result
+
+        case = self.cases["bugfix-average"]
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "rec.jsonl"
+            self.evals.run_case(case, RecordingProvider(ForgetsVerdict(), cassette, "forgetful"))
+            result = self.evals.replay_case(case, cassette)
+        self.assertEqual((result["verdict_lines"], result["gates"]), (1, 2))
+        criterion = next(c for c in result["criteria"] if c["name"].startswith("unit test and QA"))
+        self.assertFalse(criterion["passed"])
+        self.assertIn("missing: qa", criterion["detail"])
+        self.assertEqual(self.evals.summarize([result])["verdict_line_rate"], 0.5)
+
+    def test_replay_without_an_answer_fails_the_run(self):
+        case = self.cases["bugfix-average"]
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "rec.jsonl"
+            self.evals.record_case(case, self.Mock(), cassette, "mock")
+            lines = cassette.read_text(encoding="utf-8").splitlines()
+            cassette.write_text("\n".join(l for l in lines if '"agent": "qa"' not in l) + "\n", encoding="utf-8")
+            result = self.evals.replay_case(case, cassette)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("no answer 1 for qa", result["error"])
+
+    def test_changed_prompt_counts_as_drift(self):
+        case = self.cases["bugfix-average"]
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "rec.jsonl"
+            self.evals.record_case(case, self.Mock(), cassette, "mock")
+            entries = [json.loads(l) for l in cassette.read_text(encoding="utf-8").splitlines()]
+            entries[0]["fingerprint"] = "0" * 16
+            cassette.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+            result = self.evals.replay_case(case, cassette)
+        self.assertEqual(result["drift"], 1)
+        self.assertEqual(result["status"], "completed")
+
+    def test_criteria(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "a.py").write_text("def f(name): pass\n", encoding="utf-8")
+            facts = self.evals.RunFacts(
+                status="completed", error=None,
+                outputs={"qa": "All good.\nVERDICT: FAIL", "po": "Acceptance criteria: x"},
+                gates=[{"agent": "qa", "verdict": "fail", "verdict_line": True}],
+                tools=[("developer", "write_file"), ("developer", "write_file")],
+                fix_attempts=2, tokens=900, tokens_estimated=False, model_calls=4, workspace=ws,
+            )
+            case = self.evals.Case(id="c", task="t", criteria=[
+                {"type": "run_status"},
+                {"type": "verdict_lines"},
+                {"type": "output_matches", "agent": "po", "pattern": "(?i)acceptance"},
+                {"type": "output_excludes", "pattern": "TODO"},
+                {"type": "file_contains", "path": "a.py", "pattern": r"def f\(name"},
+                {"type": "file_contains", "path": "missing.py"},
+                {"type": "tool_called", "agent": "developer", "tool": "write_file", "min": 3},
+                {"type": "max_tokens", "value": 1000},
+                {"type": "max_fix_attempts", "value": 1},
+                {"type": "output_matches", "agent": "po", "pattern": "("},
+            ])
+            passed = [r["passed"] for r in self.evals.score(case, facts)]
+        self.assertEqual(passed, [True, True, True, True, True, False, False, True, False, False])
+
+    def test_bad_case_files_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.json"
+            path.write_text(json.dumps({"task": "t", "criteria": [{"type": "nope"}]}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                self.evals.Case.load(path)
+            path.write_text(json.dumps({"task": "t", "files": {"../out.txt": "x"}}), encoding="utf-8")
+            case = self.evals.Case.load(path)
+            with self.assertRaises(ValueError):
+                self.evals._seed_workspace(case, Path(tmp) / "ws")
+
+    def test_record_and_replay_settings(self):
+        from app.provider import build_provider
+        from app.replay import RecordingProvider, ReplayProvider
+        with tempfile.TemporaryDirectory() as tmp:
+            cassette = Path(tmp) / "run.jsonl"
+            with mock.patch.dict(os.environ, {"AGENT_MOCK": "1", "AGENT_RECORD": str(cassette)}, clear=False):
+                settings = Settings.from_env()
+            provider = build_provider(settings)
+            self.assertIsInstance(provider, RecordingProvider)
+            provider.chat([{"role": "system", "content": "[agent:po]"}, {"role": "user", "content": "x"}])
+            with mock.patch.dict(os.environ, {"AGENT_REPLAY": str(cassette)}, clear=False):
+                settings = Settings.from_env()
+            self.assertEqual(settings.provider_mode, "replay")
+            replay = build_provider(settings)
+            self.assertIsInstance(replay, ReplayProvider)
+            answer = replay.chat([{"role": "system", "content": "[agent:po]"}, {"role": "user", "content": "x"}])
+            self.assertIn("po output (mock)", answer.content)
+            self.assertEqual(replay.drift, [])
+
+    def test_cli_fail_under(self):
+        out = Path(tempfile.mkdtemp()) / "report.json"
+        try:
+            with mock.patch("sys.stdout"):
+                self.assertEqual(self.evals.main(["--label", "mock", "--json", str(out)]), 0)
+                self.assertEqual(self.evals.main(["--label", "mock", "--fail-under", "0.9"]), 1)
+            self.assertIn("mock", json.loads(out.read_text(encoding="utf-8"))["labels"])
+        finally:
+            shutil.rmtree(out.parent, ignore_errors=True)

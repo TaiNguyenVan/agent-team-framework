@@ -168,6 +168,8 @@ Cần có:
 
 ## 11. Test
 
+Đo chất lượng model và prompt bằng eval: xem [evals.md](evals.md). Thêm một task mẫu là thêm một file vào `evals/cases/`, rồi ghi recording cho nó.
+
 Chạy:
 
 ```powershell

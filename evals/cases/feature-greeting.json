@@ -1,0 +1,52 @@
+{
+  "id": "feature-greeting",
+  "description": "Small feature through the full team: every test and QA step must end with a VERDICT line.",
+  "workflow": "feature",
+  "task": "Change greet() in greet.py so it takes a name and returns 'Hello, <name>!'. Keep the change small and add a test in test_greet.py.",
+  "files": {
+    "greet.py": "def greet():\n    return 'Hello!'\n",
+    "test_greet.py": "import unittest\n\nfrom greet import greet\n\n\nclass GreetTests(unittest.TestCase):\n    def test_greet(self):\n        self.assertEqual(greet(), 'Hello!')\n\n\nif __name__ == '__main__':\n    unittest.main()\n"
+  },
+  "approve": "writes",
+  "criteria": [
+    {
+      "type": "run_status",
+      "equals": "completed"
+    },
+    {
+      "type": "verdict_lines",
+      "name": "every gate writes a VERDICT line"
+    },
+    {
+      "type": "output_matches",
+      "agent": "po",
+      "pattern": "(?i)acceptance criteria",
+      "name": "PO gives acceptance criteria"
+    },
+    {
+      "type": "tool_called",
+      "agent": "developer",
+      "tool": "write_file"
+    },
+    {
+      "type": "file_contains",
+      "path": "greet.py",
+      "pattern": "def greet\\(\\s*name",
+      "name": "greet() takes a name"
+    },
+    {
+      "type": "file_contains",
+      "path": "test_greet.py",
+      "pattern": "Hello, ",
+      "name": "test covers the new greeting"
+    },
+    {
+      "type": "max_fix_attempts",
+      "value": 1
+    },
+    {
+      "type": "max_tokens",
+      "value": 400000
+    }
+  ]
+}
