@@ -74,6 +74,27 @@ Lấy cây primary agent/subagent.
 }
 ```
 
+## GET /api/mcp
+
+MCP server khai báo trong `AGENT_MCP_CONFIG` ([mcp.md](mcp.md)) và trạng thái của chúng. Server chỉ khởi động khi một agent cần tool của nó, nên lúc đầu `state` là `not_started`.
+
+```json
+{
+  "servers": [
+    {
+      "name": "github",
+      "transport": "stdio",
+      "state": "running",
+      "error": null,
+      "agents": ["researcher", "analyzer"],
+      "tools": [{"name": "mcp__github__search_code", "tool": "search_code", "needs_approval": false}]
+    }
+  ]
+}
+```
+
+`state` là `not_started`, `running` hoặc `failed` (kèm `error`).
+
 ## GET /api/workflows
 
 Liệt kê các workflow mà một run có thể dùng.
@@ -465,6 +486,8 @@ http://127.0.0.1:8765/docs/architecture.md
 | `MODEL_CALL_RETRY` | Gọi model lỗi tạm thời, sẽ thử lại. `data.attempt`, `data.max_attempts`, `data.delay_seconds`, `data.error`, `data.status`, `data.retry_after` |
 | `RUN_CANCEL_REQUESTED` | Người dùng yêu cầu hủy |
 | `RUN_CANCELLED` | Run đã hủy, `data.usage` chứa tổng token tới lúc hủy |
+| `MCP_SERVER_STARTED` | Một MCP server vừa khởi động. `data.server`, `data.transport`, `data.tools` |
+| `MCP_SERVER_FAILED` | Một MCP server không khởi động được; bước chạy không có tool của nó. `data.server`, `data.error` |
 | `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu), `data.model` là `provider:model` agent dùng |
 | `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.gate` (bước này có được hỏi VERDICT không), `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
 | `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage`, `data.model` |

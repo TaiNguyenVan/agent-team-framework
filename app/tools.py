@@ -304,6 +304,9 @@ class ToolExecutor:
         policy: CommandPolicy | None = None,
         sandbox: RunSandbox | None = None,
         command_timeout_seconds: int = 120,
+        mcp=None,
+        mcp_tools: dict | None = None,
+        sandbox_require: bool = False,
     ):
         self.workspace = workspace.resolve()
         self.workspace.mkdir(parents=True, exist_ok=True)
@@ -312,11 +315,52 @@ class ToolExecutor:
         # None: commands run on this computer (the host).
         self.sandbox = sandbox
         self.command_timeout_seconds = command_timeout_seconds
+        # MCP tools granted to this step (app/mcp.py): name -> McpTool.
+        self.mcp = mcp
+        self.mcp_tools = dict(mcp_tools or {})
+        # AGENT_SANDBOX=docker with AGENT_SANDBOX_REQUIRE=1: nothing with side
+        # effects may run outside the sandbox.
+        self.sandbox_require = sandbox_require
 
     def schemas_for(self, names: tuple[str, ...]) -> list[dict]:
-        return [TOOL_SCHEMAS[name] for name in names if name in TOOL_SCHEMAS]
+        return [
+            TOOL_SCHEMAS[name] if name in TOOL_SCHEMAS else self.mcp_tools[name].schema()
+            for name in names
+            if name in TOOL_SCHEMAS or name in self.mcp_tools
+        ]
+
+    def needs_approval(self, name: str) -> bool:
+        tool = self.mcp_tools.get(name)
+        return tool.needs_approval if tool is not None else name in APPROVAL_REQUIRED
+
+    def _execute_mcp(self, agent_id: str, name: str, arguments: dict[str, Any]) -> str:
+        tool = self.mcp_tools[name]
+        if not isinstance(arguments, dict):
+            raise ToolError(f"{name} needs an object of arguments")
+        if tool.needs_approval:
+            config = self.mcp.server_config(tool.server)
+            if self.sandbox_require and not config.allow_unsandboxed:
+                raise ToolError(
+                    f"{name} would run outside the Docker sandbox (MCP server {tool.server}), and "
+                    "AGENT_SANDBOX_REQUIRE=1 refuses that. Set \"allow_unsandboxed\": true for this "
+                    "server in AGENT_MCP_CONFIG to allow it."
+                )
+            payload = {
+                "mcp_server": tool.server,
+                "mcp_tool": tool.tool,
+                "transport": config.transport,
+                "arguments": arguments,
+            }
+            if not self.approval_callback(agent_id, name, payload):
+                return f"User rejected {name}. Do not retry the same action without a new plan."
+        try:
+            return self.mcp.call(tool, arguments)
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
 
     def execute(self, agent_id: str, name: str, arguments: dict[str, Any]) -> str:
+        if name in self.mcp_tools:
+            return self._execute_mcp(agent_id, name, arguments)
         if name not in TOOL_SCHEMAS:
             raise ToolError(f"Unknown tool: {name}")
 

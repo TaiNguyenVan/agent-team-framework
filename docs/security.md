@@ -37,6 +37,10 @@ Snapshot workspace lưu nội dung file vào object của git repo trong workspa
 
 Lệnh không nhận các biến môi trường có tên bắt đầu bằng `AI_` hoặc `COMPANY_AI_`, kết thúc bằng `_KEY`, hoặc chứa `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `APIKEY`, `API_KEY`. Các biến khác như `PATH` vẫn được giữ. Secret có tên khác vẫn lọt qua, nên đừng để secret trong biến môi trường của server nếu không cần.
 
+### MCP server
+
+MCP server khai báo trong `AGENT_MCP_CONFIG` chạy với quyền của bạn, ngoài workspace và ngoài Docker sandbox. Tool MCP phải duyệt trừ khi bạn liệt kê nó trong `read_only`; hãy chỉ liệt kê tool thật sự chỉ đọc. Server stdio không nhận biến môi trường trông như secret, trừ biến bạn đưa qua `env`. Với `AGENT_SANDBOX_REQUIRE=1`, tool MCP cần duyệt bị từ chối trừ khi server có `allow_unsandboxed`. Xem [mcp.md](mcp.md).
+
 ### Prompt injection
 
 Code, tài liệu, issue, web page hoặc MCP output có thể chứa chỉ dẫn độc hại nhằm dụ agent chạy tool. Approval gate giảm rủi ro nhưng không loại bỏ hoàn toàn. Không duyệt hành động chỉ vì agent nói nó cần thiết; hãy kiểm tra payload.

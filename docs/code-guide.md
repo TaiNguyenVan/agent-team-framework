@@ -120,13 +120,9 @@ Ví dụ tool chỉ đọc không cần approval. Tool ghi file, chạy lệnh, 
 
 ## 7. Nối MCP
 
-Hướng đề xuất:
+Thêm MCP server không cần sửa code: xem [mcp.md](mcp.md). Trong code, `app/mcp.py` có `McpManager` (khởi động server khi cần, liệt kê và gọi tool), `StdioClient` và `HttpClient`. `_run_agent` thêm tool MCP của agent vào tool của bước; `ToolExecutor` gọi `_execute_mcp` cho tên bắt đầu bằng `mcp__`, hỏi duyệt nếu tool không nằm trong `read_only`.
 
-- Tạo `app/mcp_client.py` để kết nối MCP server.
-- Chuyển MCP tool schema sang schema nội bộ/OpenAI.
-- Gắn MCP server theo profile và vai trò.
-- MCP tool có tác dụng phụ phải đi qua approval gate.
-- Không cấp mọi MCP tool cho mọi agent; context sẽ phình và model dễ chọn sai tool.
+Không cấp mọi MCP tool cho mọi agent: dùng `agents` và `tools` trong file cấu hình, vì context sẽ phình và model dễ chọn sai tool.
 
 ## 8. Nối skill
 

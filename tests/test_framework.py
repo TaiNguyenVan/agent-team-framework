@@ -3470,3 +3470,256 @@ class AnthropicProviderTests(unittest.TestCase):
         self.assertEqual(assistant, {"role": "assistant", "content": first["content"]})
         self.assertEqual(payloads[1]["messages"][2]["content"][0]["tool_use_id"], "toolu_1")
         self.assertEqual(detail["models"]["analyzer"], "anthropic:claude-opus-5-6")
+
+
+FAKE_MCP = Path(__file__).resolve().parent / "fake_mcp_server.py"
+
+
+def write_mcp_config(path: Path, **server) -> Path:
+    config = {"command": sys.executable, "args": [str(FAKE_MCP)]}
+    config.update(server)
+    path.write_text(json.dumps({"mcpServers": {"fake": config}}), encoding="utf-8")
+    return path
+
+
+class McpClientTests(unittest.TestCase):
+    """MCP servers over stdio and Streamable HTTP (app/mcp.py)."""
+
+    def _manager(self, tmp: Path, **server):
+        from app.mcp import McpManager, load_config
+        from app.tools import command_env
+        manager = McpManager(load_config(write_mcp_config(tmp / "mcp.json", **server)), tmp, command_env)
+        self.addCleanup(manager.close)
+        return manager
+
+    def test_config_is_checked(self):
+        from app.mcp import load_config
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "mcp.json"
+            for bad in (
+                {},
+                {"mcpServers": {"x": {}}},
+                {"mcpServers": {"x": {"command": "a", "url": "http://x"}}},
+                {"mcpServers": {"bad name": {"command": "a"}}},
+                {"mcpServers": {"x": {"url": "ftp://x"}}},
+                {"mcpServers": {"x": {"command": "a", "agents": ["nobody"]}}},
+                {"mcpServers": {"x": {"command": "a", "env": {"A": 1}}}},
+            ):
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError, msg=bad):
+                    load_config(path, AGENT_BY_ID)
+            path.write_text("{not json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(path)
+
+    def test_tool_names(self):
+        from app.mcp import tool_name
+        self.assertEqual(tool_name("gh", "search.code"), "mcp__gh__search_code")
+        long = tool_name("server", "x" * 100)
+        self.assertLessEqual(len(long), 64)
+        self.assertNotEqual(long, tool_name("server", "x" * 99))
+
+    def test_stdio_server_tools_and_calls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {"AGENT_TEST_SECRET_TOKEN": "hush", "AGENT_TEST_VISIBLE": "seen"}
+            with mock.patch.dict(os.environ, env):
+                manager = self._manager(
+                    root, read_only=["echo", "env"], env={"FROM_CONFIG": "${AGENT_TEST_VISIBLE}"}
+                )
+                events = []
+                tools = manager.tools_for("developer", read_only=False, on_event=lambda *e: events.append(e))
+                by_name = {t.tool: t for t in tools}
+                self.assertEqual(sorted(by_name), ["echo", "env", "fail", "write_note"])
+                self.assertEqual(events[0][0], "MCP_SERVER_STARTED")
+                self.assertFalse(by_name["echo"].needs_approval)
+                self.assertTrue(by_name["write_note"].needs_approval)
+                self.assertEqual(by_name["echo"].name, "mcp__fake__echo")
+                self.assertEqual(by_name["echo"].schema()["function"]["parameters"]["required"], ["text"])
+                self.assertEqual(manager.call(by_name["echo"], {"text": "hi"}), "echo: hi")
+                self.assertEqual(manager.call(by_name["write_note"], {"text": "n"}), "wrote note.txt\n[image content omitted]")
+                self.assertEqual((root / "note.txt").read_text(encoding="utf-8"), "n")
+                self.assertEqual(manager.call(by_name["fail"], {}), "MCP tool error: it broke")
+                # Secrets of the server process are not passed on; the config's env is.
+                self.assertEqual(manager.call(by_name["env"], {"name": "AGENT_TEST_SECRET_TOKEN"}), "(unset)")
+                self.assertEqual(manager.call(by_name["env"], {"name": "FROM_CONFIG"}), "seen")
+                read_only = manager.tools_for("developer", read_only=True)
+                self.assertEqual(sorted(t.tool for t in read_only), ["echo", "env"])
+                self.assertEqual(manager.status()[0]["state"], "running")
+
+    def test_agents_and_tools_filters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), agents=["researcher"], tools=["echo"])
+            self.assertEqual(manager.tools_for("developer", read_only=False), [])
+            self.assertEqual([t.tool for t in manager.tools_for("researcher", read_only=False)], ["echo"])
+
+    def test_a_stopped_server_is_started_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp))
+            echo = next(t for t in manager.tools_for("qa", read_only=False) if t.tool == "echo")
+            server = manager._servers["fake"]
+            server.client.process.kill()
+            server.client.process.wait()
+            self.assertEqual(manager.call(echo, {"text": "again"}), "echo: again")
+
+    def test_a_server_that_cannot_start_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), command="no-such-mcp-server-xyz", args=[])
+            events = []
+            self.assertEqual(manager.tools_for("qa", read_only=False, on_event=lambda *e: events.append(e)), [])
+            self.assertEqual(events[0][0], "MCP_SERVER_FAILED")
+            self.assertEqual(manager.status()[0]["state"], "failed")
+            # Not tried again at once.
+            self.assertEqual(manager.tools_for("qa", read_only=False, on_event=lambda *e: events.append(e)), [])
+            self.assertEqual(len(events), 1)
+
+    def test_http_server(self):
+        from http.server import BaseHTTPRequestHandler
+        from app.mcp import McpManager, McpServerConfig
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((body.get("method"), self.headers.get("Mcp-Session-Id"), self.headers.get("Authorization")))
+                if "id" not in body:
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if body["method"] == "initialize":
+                    result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+                elif body["method"] == "tools/list":
+                    result = {"tools": [{"name": "lookup", "inputSchema": {"type": "object"}}]}
+                else:
+                    result = {"content": [{"type": "text", "text": "found " + body["params"]["arguments"]["q"]}]}
+                answer = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+                if body["method"] == "tools/call":
+                    data = f"event: message\ndata: {json.dumps(answer)}\n\n".encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                else:
+                    data = json.dumps(answer).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                if body["method"] == "initialize":
+                    self.send_header("Mcp-Session-Id", "sess-1")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/mcp"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"AGENT_TEST_MCP_TOKEN": "t0k"}):
+            config = McpServerConfig(name="remote", url=url, headers={"Authorization": "Bearer ${AGENT_TEST_MCP_TOKEN}"}, read_only=("lookup",))
+            manager = McpManager([config], Path(tmp), dict)
+            with mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}):
+                tools = manager.tools_for("qa", read_only=True)
+                self.assertEqual([t.name for t in tools], ["mcp__remote__lookup"])
+                self.assertEqual(manager.call(tools[0], {"q": "x"}), "found x")
+        self.assertEqual(seen[0], ("initialize", None, "Bearer t0k"))
+        self.assertEqual(seen[-1][1], "sess-1")
+
+
+class McpTeam:
+    """Mock team whose developer calls the fake MCP server's write_note."""
+
+    def __init__(self, tool="mcp__fake__write_note"):
+        from app.provider import MockProvider
+        self.mock = MockProvider()
+        self.tool = tool
+        self.seen_tools = {}
+
+    def chat(self, messages, tools=None, on_activity=None):
+        from app.provider import ChatResult
+        agent = agent_of(messages)
+        self.seen_tools[agent] = sorted(t["function"]["name"] for t in tools or [])
+        if agent == "developer" and not any(m.get("role") == "tool" for m in messages):
+            return ChatResult(content="Writing a note.", tool_calls=[tool_call("m1", self.tool, {"text": "from mcp"})])
+        return self.mock.chat(messages, tools, on_activity)
+
+
+class WorkflowMcpTests(CrashTestCase):
+    def _manager(self, root: Path, **extra):
+        (root / "workspace").mkdir(parents=True, exist_ok=True)
+        config = write_mcp_config(root / "mcp.json", **extra.pop("server", {}))
+        manager = WorkflowManager(self._settings(root, mcp_config=config, snapshots=False, **extra))
+        self.addCleanup(manager.close)
+        manager.provider = McpTeam()
+        return manager
+
+    def test_mcp_tool_with_side_effects_waits_for_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, server={"read_only": ["echo"]})
+            run = manager.create_run("Write a note", "bugfix")
+            deadline = time.time() + 15
+            approval = None
+            while time.time() < deadline and approval is None:
+                pending = [a for a in manager.get_run_detail(run["id"])["approvals"] if a["status"] == "pending"]
+                approval = pending[0] if pending else None
+                time.sleep(0.02)
+            self.assertIsNotNone(approval)
+            self.assertEqual(approval["action"], "mcp__fake__write_note")
+            self.assertEqual(approval["payload"]["mcp_server"], "fake")
+            self.assertEqual(approval["payload"]["arguments"], {"text": "from mcp"})
+            self.assertFalse((root / "workspace" / "note.txt").exists())
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            self.assertEqual((root / "workspace" / "note.txt").read_text(encoding="utf-8"), "from mcp")
+            types = [e["type"] for e in detail["events"]]
+            self.assertEqual(types.count("MCP_SERVER_STARTED"), 1)
+            self.assertIn("mcp__fake__echo", manager.provider.seen_tools["investigator"])
+
+    def test_read_only_workflow_gets_only_read_only_tools(self):
+        if not HAS_GIT:
+            self.skipTest("git not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, server={"read_only": ["echo"]})
+            make_git_repo(root / "workspace")
+            run = manager.create_run("Review", "code-review", "HEAD~1...HEAD")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            tools = manager.provider.seen_tools["qa"]
+            self.assertIn("mcp__fake__echo", tools)
+            self.assertNotIn("mcp__fake__write_note", tools)
+
+    def test_sandbox_require_refuses_unsandboxed_mcp_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, sandbox="docker", sandbox_require=True)
+            run = manager.create_run("Write a note", "bugfix")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            errors = [e for e in detail["events"] if e["type"] == "TOOL_CALL_ERROR"]
+            self.assertIn("AGENT_SANDBOX_REQUIRE=1", errors[0]["data"]["output"])
+            self.assertEqual(detail["approvals"], [])
+            self.assertFalse((root / "workspace" / "note.txt").exists())
+
+    def test_mcp_endpoint_and_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root)
+            self.assertTrue(manager.settings.public_dict()["mcp_config"])
+            self.assertEqual(manager.mcp.status()[0]["state"], "not_started")
+            from dataclasses import replace
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            handler = make_handler(manager, replace(manager.settings, port=port))
+            httpd = ThreadingHTTPServer(("127.0.0.1", port), handler)
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/mcp")
+                body = json.loads(conn.getresponse().read())
+                conn.close()
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+            self.assertEqual(body["servers"][0]["name"], "fake")

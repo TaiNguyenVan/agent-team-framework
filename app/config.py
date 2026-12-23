@@ -118,6 +118,8 @@ class Settings:
     # Endpoints other than "openai" (which uses base_url/api_key/model).
     endpoints: dict[str, Endpoint] = field(default_factory=dict)
     anthropic: AnthropicConfig = field(default_factory=AnthropicConfig)
+    # JSON file of MCP servers whose tools agents may use (app/mcp.py).
+    mcp_config: Path | None = None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -195,6 +197,7 @@ class Settings:
             models=models,
             endpoints=endpoints,
             anthropic=anthropic_config_from_env(stream=stream, timeout=request_timeout),
+            mcp_config=_env_path("AGENT_MCP_CONFIG"),
         )
 
     def command_policy(self) -> CommandPolicy:
@@ -277,6 +280,7 @@ class Settings:
             "sandbox_image": self.sandbox_image if self.sandbox == "docker" else None,
             "sandbox_network": self.sandbox_network if self.sandbox == "docker" else None,
             "command_timeout_seconds": self.command_timeout_seconds,
+            "mcp_config": bool(self.mcp_config),
             "recording": bool(self.record_path),
             "replay": self.replay_path.name if self.replay_path else None,
         }
