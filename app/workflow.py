@@ -16,6 +16,7 @@ from .retry import retry_delay
 from .snapshots import SnapshotError, WorkspaceSnapshots
 from .store import Store
 from .sandbox import DockerSandbox, RunSandbox, database_label
+from .locks import WorkspaceLock
 from .mcp import McpManager, load_config as load_mcp_config
 from .tools import ToolError, ToolExecutor, command_env, find_secret_paths, is_valid_git_target
 from . import timing
@@ -213,9 +214,10 @@ class TokenLimitExceeded(RuntimeError):
 class WorkflowManager:
     """Runs the agile team workflow and owns approvals/cancellation.
 
-    Version 0.1 runs stages sequentially in a background thread. That is a
-    deliberate skeleton choice: it is predictable against one company AI
-    endpoint and easy to debug. Independent stages can be parallelized later.
+    Each run has a background thread that walks its workflow's steps in
+    order; the steps of a parallel group (WorkflowStep.group) run at the same
+    time in threads of their own. A run that writes holds a lock on the
+    workspace (app/locks.py), so two runs never edit the same files at once.
     """
 
     def __init__(self, settings: Settings, docker_runner=None):
@@ -243,7 +245,12 @@ class WorkflowManager:
         # last sent data; see get_run_detail()["activity"].
         self._activity: dict[str, dict[str, dict[str, Any]]] = {}
         # Approvals asked for in the step each run is on, saved with its checkpoint.
-        self._step_approvals: dict[str, list[str]] = {}
+        self._step_approvals: dict[tuple[str, int], list[str]] = {}
+        # run_id -> approvals it is waiting for right now (parallel steps can
+        # wait for several at once).
+        self._waiting: dict[str, int] = {}
+        # run_id -> the run's workspace lock, while it holds one.
+        self._workspace_locks: dict[str, WorkspaceLock] = {}
         # Runs whose thread is working in this process.
         self._active: set[str] = set()
         self._lock = threading.Lock()
@@ -373,12 +380,27 @@ class WorkflowManager:
         context: dict[str, str] = {}
         index = 0
         while index < len(definition.steps):
-            checkpoint = by_index.get(index)
-            if not checkpoint or checkpoint["agent_id"] != definition.steps[index].agent_id:
+            # A parallel group counts as finished only when all its steps
+            # are; the outputs of its finished steps are reused either way.
+            end = self._unit_end(definition, index)
+            finished = True
+            for i in range(index, end):
+                checkpoint = by_index.get(i)
+                if checkpoint and checkpoint["agent_id"] == definition.steps[i].agent_id:
+                    context[checkpoint["agent_id"]] = checkpoint["output"]
+                else:
+                    finished = False
+            if not finished:
                 break
-            context[checkpoint["agent_id"]] = checkpoint["output"]
-            index += 1
+            index = end
         return definition, index, context
+
+    def _unfinished(
+        self, definition: WorkflowDefinition, start_index: int, context: dict[str, str]
+    ) -> list[int]:
+        """Steps of the unit at ``start_index`` that a resume runs."""
+        end = self._unit_end(definition, start_index)
+        return [i for i in range(start_index, end) if definition.steps[i].agent_id not in context]
 
     def resume_run(
         self, run_id: str, restore_workspace: bool = False, *, auto: bool = False
@@ -417,18 +439,31 @@ class WorkflowManager:
         if start_index >= len(definition.steps):
             raise RunNotResumable("every step already finished; nothing to resume")
 
-        step_agent = definition.steps[start_index].agent_id
         restored: dict[str, Any] | None = None
         if restore_workspace:
             restored = self._restore_workspace(run_id, start_index)
             self.store.clear_journal(run_id)
-        else:
-            # Only the unfinished step's journal can be replayed.
-            self.store.clear_journal(run_id, keep_step=start_index)
-        journal = self.store.journal_summary(run_id, start_index)
-        replays_usage = bool(
-            journal and journal["agent_id"] == step_agent and journal["counts"].get("model_result")
-        )
+            # The workspace is back to before this unit, so a parallel
+            # group's finished steps run again too.
+            context = {
+                s.agent_id: context[s.agent_id]
+                for s in definition.steps[:start_index]
+                if s.agent_id in context
+            }
+        unfinished = self._unfinished(definition, start_index, context)
+        if not restore_workspace:
+            # Only the unfinished steps' journals can be replayed.
+            self.store.clear_journal(run_id, keep_steps=unfinished)
+        journals = {i: self.store.journal_summary(run_id, i) for i in unfinished}
+        # Agents whose journal replays model calls (their tokens are re-added).
+        replaying = [
+            definition.steps[i].agent_id
+            for i, journal in journals.items()
+            if journal
+            and journal["agent_id"] == definition.steps[i].agent_id
+            and journal["counts"].get("model_result")
+        ]
+        journal = journals.get(unfinished[0]) if unfinished else None
 
         with self._lock:
             # Count tokens used so far, so AGENT_MAX_RUN_TOKENS covers the
@@ -438,11 +473,12 @@ class WorkflowManager:
                 agent_id: dict(usage)
                 for agent_id, usage in token_usage.summarize(events, live)["agents"].items()
             }
-            if replays_usage:
+            finished = token_usage.summarize(events)["agents"]
+            for step_agent in replaying:
                 # Replaying the journal adds that step's recorded calls again,
                 # so keep only what the agent used in earlier, finished runs
                 # of its step (a fix loop can run a step more than once).
-                earlier = token_usage.summarize(events)["agents"].get(step_agent)
+                earlier = finished.get(step_agent)
                 if earlier:
                     seeded[step_agent] = dict(earlier)
                 else:
@@ -454,8 +490,8 @@ class WorkflowManager:
         self.store.add_event(
             run_id,
             "RUN_RESUMED",
-            f"Run resumed from {definition.steps[start_index].agent_id}",
-            agent_id=definition.steps[start_index].agent_id,
+            f"Run resumed from {definition.steps[unfinished[0]].agent_id}",
+            agent_id=definition.steps[unfinished[0]].agent_id,
             data={
                 "previous_status": run["status"],
                 "from_step": start_index,
@@ -572,9 +608,11 @@ class WorkflowManager:
             and failure_reason(run["events"]) != "verification_failed"
         )
         run["fix_loop"] = self._fix_loop_detail(definition, run["events"])
-        run["resume_from"] = (
-            definition.steps[resume_index].agent_id if run["resumable"] and definition else None
+        unfinished = (
+            self._unfinished(definition, resume_index, done)
+            if run["resumable"] and definition else []
         )
+        run["resume_from"] = definition.steps[unfinished[0]].agent_id if unfinished else None
         snapshots = self.store.list_snapshots(run_id)
         run["snapshots"] = [
             {key: snap[key] for key in ("step_index", "agent_id", "commit_sha", "created_at")}
@@ -582,8 +620,8 @@ class WorkflowManager:
         ]
         journal = None
         restore_point = None
-        if run["resumable"]:
-            journal = self.store.journal_summary(run_id, resume_index)
+        if run["resumable"] and unfinished:
+            journal = self.store.journal_summary(run_id, unfinished[0])
             if journal and journal["agent_id"] != run["resume_from"]:
                 journal = None
             restore_point = next(
@@ -804,7 +842,9 @@ class WorkflowManager:
         waiter = threading.Event()
         with self._lock:
             self._approval_waiters[approval_id] = waiter
-            self._step_approvals.setdefault(run_id, []).append(approval_id)
+            if journal:
+                self._step_approvals.setdefault((run_id, journal[0]), []).append(approval_id)
+            self._waiting[run_id] = self._waiting.get(run_id, 0) + 1
         self._set_activity(run_id, agent_id, "approval", tool=action)
         self._set_agent_status(run_id, agent_id, "waiting_approval")
         self.store.update_run(run_id, status="waiting_approval")
@@ -837,6 +877,8 @@ class WorkflowManager:
         with self._lock:
             decision = self._approval_decisions.pop(approval_id, False)
             self._approval_waiters.pop(approval_id, None)
+            self._waiting[run_id] = max(self._waiting.get(run_id, 1) - 1, 0)
+            still_waiting = self._waiting[run_id] > 0
         if journal and decided:
             step_index, turn, index = journal
             self.store.append_journal(
@@ -845,7 +887,7 @@ class WorkflowManager:
             )
         self._set_agent_status(run_id, agent_id, "running")
         self._set_activity(run_id, agent_id, "tool", tool=action)
-        if not self._is_cancelled(run_id):
+        if not self._is_cancelled(run_id) and not still_waiting:
             self.store.update_run(run_id, status="running")
         return decision
 
@@ -860,6 +902,7 @@ class WorkflowManager:
     ) -> None:
         context = dict(context or {})
         try:
+            self._acquire_workspace(run_id, workflow)
             self.store.update_run(run_id, status="running")
             if start_index == 0 and not context:
                 self.store.add_event(
@@ -884,31 +927,49 @@ class WorkflowManager:
             attempts = fix_attempts(self.store.list_events(run_id)) if fixer_index is not None else []
             index = start_index
             while index < len(workflow.steps):
-                step = workflow.steps[index]
                 if self._is_cancelled(run_id):
                     raise InterruptedError("Run cancelled by user")
-                with self._lock:
-                    self._step_approvals[run_id] = []
-                gate = workflow.is_gate(index)
+                end = self._unit_end(workflow, index)
+                members = list(range(index, end))
+                # Outputs from before this unit, in step order. A resumed
+                # parallel group may already have some members' outputs.
+                before = {
+                    s.agent_id: context[s.agent_id]
+                    for s in workflow.steps[:index]
+                    if s.agent_id in context
+                }
+                todo = [i for i in members if workflow.steps[i].agent_id not in context]
                 current = attempts[-1] if attempts and index >= (fixer_index or 0) else None
-                output, usage = self._run_agent(
-                    run_id, task, context, workflow, step, target, step_index=index,
-                    gate=gate,
-                    fix=current,
-                )
-                context[step.agent_id] = output
-                with self._lock:
-                    approvals = list(self._step_approvals.get(run_id, []))
-                self.store.save_checkpoint(run_id, index, step.agent_id, output, usage, approvals)
+                if len(members) == 1:
+                    outputs = {index: self._run_step(run_id, task, before, workflow, index, target, current)}
+                else:
+                    outputs = self._run_group(run_id, task, before, workflow, todo, target, current)
+                context = dict(before)
+                for i in members:
+                    agent_id = workflow.steps[i].agent_id
+                    context[agent_id] = outputs[i] if i in outputs else self._done_output(run_id, i)
                 if snapshots:
-                    self._snapshot(run_id, snapshots, index, step.agent_id)
-                if gate and parse_verdict(output) == FAIL:
+                    last = workflow.steps[end - 1].agent_id
+                    label = None if len(members) == 1 else (
+                        "after steps " + ", ".join(workflow.steps[i].agent_id for i in members)
+                    )
+                    self._snapshot(run_id, snapshots, end - 1, last, label=label)
+                failed = next(
+                    (
+                        i for i in members
+                        if workflow.is_gate(i)
+                        and parse_verdict(context[workflow.steps[i].agent_id]) == FAIL
+                    ),
+                    None,
+                )
+                if failed is not None:
+                    agent_id = workflow.steps[failed].agent_id
                     limit = attempts[-1]["max_attempts"] if attempts else self.settings.max_fix_attempts
                     if len(attempts) >= limit:
-                        raise VerificationFailed(step.agent_id, len(attempts), limit)
+                        raise VerificationFailed(agent_id, len(attempts), limit)
                     attempt = self._start_fix_attempt(
-                        run_id, workflow, index, output, context, len(attempts) + 1, limit,
-                        snapshots,
+                        run_id, workflow, failed, context[agent_id], context, len(attempts) + 1,
+                        limit, snapshots,
                     )
                     attempts.append(attempt)
                     context = {
@@ -918,7 +979,7 @@ class WorkflowManager:
                     }
                     index = fixer_index  # type: ignore[assignment]
                     continue
-                index += 1
+                index = end
 
             result = context.get(workflow.result_agent, "")
             self.store.update_run(run_id, status="completed", result=result)
@@ -975,14 +1036,149 @@ class WorkflowManager:
         finally:
             self._close_sandbox(run_id)
             self._clear_activity(run_id)
+            self._release_workspace(run_id)
             with self._lock:
                 self._active.discard(run_id)
-                self._step_approvals.pop(run_id, None)
+                for key in [k for k in self._step_approvals if k[0] == run_id]:
+                    self._step_approvals.pop(key, None)
+                self._waiting.pop(run_id, None)
                 # An agent that did not finish should not stay "running".
                 statuses = self._agent_status.get(run_id, {})
                 for agent_id, status in statuses.items():
                     if status in {"running", "waiting_approval"}:
                         statuses[agent_id] = "stopped"
+
+    def _unit_end(self, workflow: WorkflowDefinition, index: int) -> int:
+        return workflow.unit_end(index) if self.settings.parallel_steps else index + 1
+
+    def _done_output(self, run_id: str, index: int) -> str:
+        checkpoint = next(
+            (cp for cp in self.store.list_checkpoints(run_id) if cp["step_index"] == index), None
+        )
+        return checkpoint["output"] if checkpoint else ""
+
+    def _run_step(
+        self,
+        run_id: str,
+        task: str,
+        context: dict[str, str],
+        workflow: WorkflowDefinition,
+        index: int,
+        target: str | None,
+        fix: dict[str, Any] | None,
+    ) -> str:
+        """Run one step and save its checkpoint; returns its output."""
+        step = workflow.steps[index]
+        with self._lock:
+            self._step_approvals[(run_id, index)] = []
+        output, usage = self._run_agent(
+            run_id, task, context, workflow, step, target, step_index=index,
+            gate=workflow.is_gate(index), fix=fix,
+        )
+        with self._lock:
+            approvals = list(self._step_approvals.pop((run_id, index), []))
+        self.store.save_checkpoint(run_id, index, step.agent_id, output, usage, approvals)
+        return output
+
+    def _run_group(
+        self,
+        run_id: str,
+        task: str,
+        context: dict[str, str],
+        workflow: WorkflowDefinition,
+        indexes: list[int],
+        target: str | None,
+        fix: dict[str, Any] | None,
+    ) -> dict[int, str]:
+        """Run the steps at ``indexes`` at the same time, each in its own
+        thread with the same prior outputs. Waits for all of them.
+
+        If one fails, the others are stopped (as if cancelled) and the first
+        failure in step order is raised, so the run ends as that step's
+        failure would end it.
+        """
+        outputs: dict[int, str] = {}
+        errors: dict[int, BaseException] = {}
+
+        def member(index: int) -> None:
+            try:
+                outputs[index] = self._run_step(
+                    run_id, task, dict(context), workflow, index, target, fix
+                )
+            except BaseException as exc:  # handed to the run thread below
+                errors[index] = exc
+                if not isinstance(exc, InterruptedError):
+                    self._abort(run_id)
+
+        if not indexes:
+            return outputs
+        if len(indexes) == 1:
+            member(indexes[0])
+        else:
+            self.store.add_event(
+                run_id,
+                "PARALLEL_STARTED",
+                "Running at the same time: " + ", ".join(workflow.steps[i].agent_id for i in indexes),
+                data={"steps": indexes, "agents": [workflow.steps[i].agent_id for i in indexes]},
+            )
+            threads = [
+                threading.Thread(
+                    target=member, args=(i,), name=f"agent-run-{run_id}-step-{i}", daemon=True
+                )
+                for i in indexes
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        if errors:
+            real = [errors[i] for i in sorted(errors) if not isinstance(errors[i], InterruptedError)]
+            raise real[0] if real else errors[min(errors)]
+        return outputs
+
+    def _abort(self, run_id: str) -> None:
+        """Stop the other steps of a parallel group after one failed."""
+        with self._lock:
+            flag = self._cancel_flags.get(run_id)
+        if flag is not None and not flag.is_set():
+            flag.set()
+            self.store.expire_pending_approvals(run_id)
+
+    def _acquire_workspace(self, run_id: str, workflow: WorkflowDefinition) -> None:
+        """Wait until no other run writes this workspace (read-only runs do
+        not wait). The run stays queued meanwhile and can be cancelled."""
+        if not self.settings.workspace_lock or workflow.read_only:
+            return
+        lock = WorkspaceLock(self.settings.workspace)
+        reported = False
+        while not lock.acquire({"run_id": run_id}):
+            if not reported:
+                holder = lock.holder() or {}
+                self.store.update_run(run_id, status="queued")
+                self.store.add_event(
+                    run_id,
+                    "WORKSPACE_LOCK_WAIT",
+                    "Waiting for another run to finish with this workspace"
+                    + (f" (run {holder['run_id']})" if holder.get("run_id") else ""),
+                    data={"holder": {k: holder.get(k) for k in ("run_id", "pid", "host")}},
+                )
+                reported = True
+            with self._lock:
+                flag = self._cancel_flags.get(run_id)
+            if flag is not None and flag.wait(0.5):
+                raise InterruptedError("Run cancelled by user")
+            if flag is None:
+                time.sleep(0.5)
+        with self._lock:
+            self._workspace_locks[run_id] = lock
+        if reported:
+            self.store.add_event(run_id, "WORKSPACE_LOCK_ACQUIRED", "Workspace is free; starting")
+
+    def _release_workspace(self, run_id: str) -> None:
+        with self._lock:
+            lock = self._workspace_locks.pop(run_id, None)
+        if lock is not None:
+            lock.release()
 
     def _start_fix_attempt(
         self,
@@ -1314,7 +1510,7 @@ class WorkflowManager:
                 approval_id = approval_plan.get("approval_id")
                 if approval_id:
                     with self._lock:
-                        self._step_approvals.setdefault(run_id, []).append(approval_id)
+                        self._step_approvals.setdefault((run_id, step_index), []).append(approval_id)
                 self.store.add_event(
                     run_id,
                     "APPROVAL_REUSED",
@@ -1484,7 +1680,9 @@ class WorkflowManager:
                     tool_output = known["result"]["output"]
                     if known.get("approval_id"):
                         with self._lock:
-                            self._step_approvals.setdefault(run_id, []).append(known["approval_id"])
+                            self._step_approvals.setdefault((run_id, step_index), []).append(
+                                known["approval_id"]
+                            )
                     step_timing["replayed_tool_calls"] += 1
                     self.store.add_event(
                         run_id,

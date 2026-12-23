@@ -54,6 +54,8 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_SANDBOX_MEMORY` | `1g` | Giới hạn RAM của container |
 | `AGENT_SANDBOX_CPUS` | `1` | Số CPU container được dùng |
 | `AGENT_SANDBOX_PIDS` | `256` | Số tiến trình tối đa trong container |
+| `AGENT_PARALLEL` | `1` | Chạy cùng lúc các bước trong một nhóm song song (Researcher, Analyzer, Investigator; ba bước test của `feature`). `0` để chạy lần lượt |
+| `AGENT_WORKSPACE_LOCK` | `1` | Run có ghi file chờ khi run khác đang dùng cùng workspace, kể cả run của server khác trên máy này. `0` để tắt |
 | `AGENT_MCP_CONFIG` | Rỗng | File JSON khai báo MCP server mà agent được dùng tool. Xem [Nối MCP server](mcp.md) |
 | `AGENT_RECORD` | Rỗng | Đường dẫn file `.jsonl`. Mọi câu trả lời của model được ghi thêm vào file này, để phát lại sau. Xem [Eval chất lượng](evals.md) |
 | `AGENT_REPLAY` | Rỗng | Đường dẫn một recording. Server trả lời mọi lần gọi model từ file này thay vì gọi model |

@@ -19,6 +19,10 @@ class WorkflowStep:
     instructions: str = ""
     # None means the agent's own tools from agents.py.
     tools: tuple[str, ...] | None = None
+    # Consecutive steps with the same group run at the same time
+    # (AGENT_PARALLEL). Each sees the outputs from before the group, not
+    # each other's.
+    group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,27 @@ class WorkflowDefinition:
     def agent_ids(self) -> tuple[str, ...]:
         return tuple(step.agent_id for step in self.steps)
 
+    def unit_end(self, index: int) -> int:
+        """End (exclusive) of the unit that starts at ``index``: the steps of
+        its parallel group, or just that step."""
+        group = self.steps[index].group
+        end = index + 1
+        if group is None:
+            return end
+        while end < len(self.steps) and self.steps[end].group == group:
+            end += 1
+        return end
+
+    def unit_start(self, index: int) -> int:
+        """First step of the unit that holds ``index``."""
+        group = self.steps[index].group
+        start = index
+        if group is None:
+            return start
+        while start > 0 and self.steps[start - 1].group == group:
+            start -= 1
+        return start
+
     def public_dict(self) -> dict:
         return {
             "id": self.id,
@@ -64,6 +89,10 @@ class WorkflowDefinition:
             "result_agent": self.result_agent,
             "read_only": self.read_only,
             "requires_target": self.requires_target,
+            "parallel_groups": [
+                [s.agent_id for s in self.steps if s.group == g]
+                for g in dict.fromkeys(s.group for s in self.steps if s.group)
+            ],
             "fix_loop": (
                 {"fixer": self.fix_loop.fixer, "gates": list(self.fix_loop.gates)}
                 if self.fix_loop else None
@@ -113,13 +142,15 @@ FEATURE = WorkflowDefinition(
         WorkflowStep("scrum-master", "Create sprint plan and definition of done"),
         WorkflowStep("architect", "Design the solution architecture"),
         WorkflowStep("tech-lead", "Create the implementation plan"),
-        WorkflowStep("researcher", "Research facts and constraints"),
-        WorkflowStep("analyzer", "Analyze existing code and impact"),
-        WorkflowStep("investigator", "Investigate risks and uncertain behavior"),
+        # Three independent looks at the problem, at the same time.
+        WorkflowStep("researcher", "Research facts and constraints", group="discovery"),
+        WorkflowStep("analyzer", "Analyze existing code and impact", group="discovery"),
+        WorkflowStep("investigator", "Investigate risks and uncertain behavior", group="discovery"),
         WorkflowStep("developer", "Implement the smallest correct increment"),
-        WorkflowStep("unit-test", "Design/run unit tests"),
-        WorkflowStep("integration-test", "Design/run integration tests"),
-        WorkflowStep("system-test", "Design/run system tests"),
+        # Three test levels of the same change, at the same time.
+        WorkflowStep("unit-test", "Design/run unit tests", group="tests"),
+        WorkflowStep("integration-test", "Design/run integration tests", group="tests"),
+        WorkflowStep("system-test", "Design/run system tests", group="tests"),
         WorkflowStep("tester", "Summarize test strategy and evidence"),
         WorkflowStep("qa", "Final QA review and go/no-go"),
     ),

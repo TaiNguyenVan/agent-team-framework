@@ -122,32 +122,34 @@ Workflow `read_only` bỏ mọi tool cần approval khỏi tất cả các bư�
 
 ### Workflow `feature`
 
-Workflow `feature` chạy tuần tự theo thứ tự:
+Workflow `feature` chạy theo thứ tự sau; các bước trong ngoặc vuông chạy cùng lúc:
 
 ```text
 PO
 → Scrum Master
 → Architect
 → Tech Lead
-→ Researcher
-→ Analyzer
-→ Investigator
+→ [Researcher | Analyzer | Investigator]
 → Developer
-→ Unit Test
-→ Integration Test
-→ System Test
+→ [Unit Test | Integration Test | System Test]
 → Tester
 → QA
 ```
 
-Lý do chạy tuần tự:
+### Chạy song song
 
-- Dễ debug khi endpoint công ty chưa rõ khả năng tool calling/context.
-- Tránh nhiều agent cùng gọi một endpoint và gây quá tải.
-- Event log rõ ràng, biết chính xác agent nào đang chạy.
-- Phù hợp giai đoạn học và kiểm chứng.
+Các bước liền nhau cùng `group` trong `WorkflowStep` là một nhóm song song (`discovery` và `tests` trong `feature`). `_run_group` chạy mỗi bước của nhóm trong một thread riêng và chờ cả nhóm xong:
 
-Các stage độc lập như Researcher/Analyzer/Investigator hoặc ba nhánh test có thể chạy song song ở version sau.
+- Mọi bước trong nhóm nhận cùng output của các bước trước nhóm, không thấy output của nhau. Bước sau nhóm thấy output của cả nhóm, theo thứ tự trong workflow.
+- Mỗi bước vẫn có nhật ký bước, checkpoint, thời gian và token riêng. Duyệt được hỏi cùng lúc; run ở trạng thái `waiting_approval` tới khi mọi duyệt đang chờ được trả lời.
+- Một bước lỗi thì các bước khác trong nhóm được dừng như khi Cancel, và run kết thúc theo lỗi của bước lỗi đầu tiên theo thứ tự workflow. Bước đang chờ model trả lời có thể vẫn xong và được lưu.
+- Vòng sửa lỗi: khi cả nhóm xong, gate đầu tiên (theo thứ tự) báo FAIL sẽ gửi việc về Developer.
+- Resume giữa nhóm chỉ chạy lại bước chưa xong; bước đã xong được dùng lại. Resume có khôi phục workspace thì chạy lại cả nhóm, vì workspace quay về trước nhóm. Snapshot workspace được chụp sau cả nhóm.
+- Nhiều bước cùng gọi một endpoint: lỗi 429 được thử lại như mọi lỗi tạm thời. `AGENT_PARALLEL=0` chạy mọi bước lần lượt như trước (khi đó bước sau trong nhóm thấy output của bước trước).
+
+### Khóa workspace
+
+Run có ghi file giữ một khóa trên workspace (`app/locks.py`): khóa file của hệ điều hành trong thư mục temp, tên theo hash đường dẫn thật của workspace. Run thứ hai trên cùng workspace, kể cả của server khác trên cùng máy, ở trạng thái `queued` với event `WORKSPACE_LOCK_WAIT` tới khi run đầu xong, và Cancel được trong lúc chờ. Khóa tự mất khi tiến trình giữ nó chết, nên không bao giờ kẹt. Run chỉ đọc (`code-review`) không cần khóa. `AGENT_WORKSPACE_LOCK=0` để tắt.
 
 ### Vòng sửa lỗi
 

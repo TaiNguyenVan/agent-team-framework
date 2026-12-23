@@ -137,15 +137,9 @@ Không nạp toàn bộ skill vào mọi prompt. Chỉ nạp skill liên quan đ
 
 ## 9. Song song hóa workflow
 
-Hiện tại `_run_workflow()` chạy tuần tự. Khi song song hóa:
+Đặt cùng `group` cho các bước liền nhau và độc lập trong `workflows.py` để chúng chạy cùng lúc, ví dụ `WorkflowStep("researcher", "...", group="discovery")`. Chỉ nhóm các bước không cần output của nhau, vì trong nhóm chúng không thấy output của nhau. Xem [Chạy song song](architecture.md#chạy-song-song).
 
-- Chỉ chạy song song stage độc lập.
-- Mỗi agent cần context snapshot riêng.
-- Event/store phải thread-safe.
-- Cần giới hạn số request đồng thời tới endpoint công ty.
-- Approval vẫn phải hiển thị rõ agent nào đang chờ.
-
-Ứng viên song song đầu tiên: Researcher, Analyzer, Investigator. Ứng viên thứ hai: Unit, Integration, System Test.
+Code: `_run_workflow` đi theo từng "unit" (một bước, hoặc cả nhóm: `WorkflowDefinition.unit_end`); `_run_group` chạy các bước trong thread riêng qua `_run_step`. Store dùng khóa nên an toàn giữa các thread; trạng thái theo bước (`_step_approvals`) có khóa `(run_id, step_index)`.
 
 ## 10. Thêm vòng lặp sửa lỗi
 

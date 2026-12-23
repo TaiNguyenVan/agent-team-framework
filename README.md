@@ -198,9 +198,11 @@ Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 
 | Workflow | Agent tham gia | Kết quả |
 |---|---|---|
-| `feature` (mặc định) | Toàn bộ team, từ PO tới QA | Đánh giá go/no-go của QA |
+| `feature` (mặc định) | Toàn bộ team, từ PO tới QA; Researcher, Analyzer, Investigator chạy cùng lúc, ba bước test cũng vậy | Đánh giá go/no-go của QA |
 | `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Nguyên nhân gốc, bản sửa, test hồi quy |
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Danh sách vấn đề theo mức độ và kết luận review |
+
+Hai run có ghi file không chạy cùng lúc trên một workspace: run sau chờ (`queued`) tới khi run trước xong. `AGENT_PARALLEL=0` tắt chạy song song.
 
 Workflow `code-review` chỉ đọc và cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
 
@@ -274,6 +276,7 @@ agent-team-framework/
 │   ├── anthropic_provider.py # Provider Anthropic (Claude)
 │   ├── routing.py          # Model và provider của từng agent (AGENT_MODELS)
 │   ├── mcp.py              # MCP client: tool từ MCP server (AGENT_MCP_CONFIG)
+│   ├── locks.py            # Khóa workspace giữa các run
 │   ├── tools.py            # Tool file/shell/git có giới hạn workspace và approval
 │   ├── store.py            # SQLite: runs/events/approvals
 │   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs
@@ -314,7 +317,7 @@ Chi tiết: [`docs/security.md`](docs/security.md)
 
 ## Giới hạn v0.1
 
-- Workflow chạy tuần tự, chưa song song. Người dùng tự chọn workflow; hệ thống chưa tự chọn theo yêu cầu.
+- Chỉ các nhóm song song khai báo sẵn chạy cùng lúc. Người dùng tự chọn workflow; hệ thống chưa tự chọn theo yêu cầu.
 - Chưa nối MCP và skill.
 - Mới có mock mode và một provider tương thích OpenAI; chưa có provider khác hay profile cấu hình riêng.
 - Dashboard nhận event bằng polling, API có SSE cho event. Text model đang stream chưa hiện trên dashboard, chỉ hiện số ký tự đã nhận.

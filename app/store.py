@@ -449,18 +449,24 @@ class Store:
         return entries
 
     def clear_journal(
-        self, run_id: str, *, step_index: int | None = None, keep_step: int | None = None
+        self,
+        run_id: str,
+        *,
+        step_index: int | None = None,
+        keep_step: int | None = None,
+        keep_steps: tuple[int, ...] | list[int] | None = None,
     ) -> int:
         """Delete the run's journal: only step_index's entries if given, else
-        all of them except keep_step's."""
+        all of them except keep_step's (or keep_steps')."""
         query = "DELETE FROM step_journal WHERE run_id = ?"
         values: list[Any] = [run_id]
+        keep = list(keep_steps or []) + ([keep_step] if keep_step is not None else [])
         if step_index is not None:
             query += " AND step_index = ?"
             values.append(step_index)
-        elif keep_step is not None:
-            query += " AND step_index != ?"
-            values.append(keep_step)
+        elif keep:
+            query += f" AND step_index NOT IN ({', '.join('?' for _ in keep)})"
+            values.extend(keep)
         with self._connection() as conn:
             return conn.execute(query, values).rowcount
 
