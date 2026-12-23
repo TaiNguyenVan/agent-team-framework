@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from .diffs import write_diff
 from .sandbox import CommandPolicy, CommandRefused, RunSandbox, SandboxUnavailable
 
 ApprovalCallback = Callable[[str, str, dict[str, Any]], bool]
@@ -320,7 +321,25 @@ class ToolExecutor:
             raise ToolError(f"Unknown tool: {name}")
 
         payload = arguments
-        if name == "run_command":
+        if name == "write_file":
+            # Check the path before asking, so the user is never asked to
+            # approve a write that would be refused anyway, and show what
+            # changes compared with the file as it is now.
+            path = arguments.get("path", "")
+            content = arguments.get("content", "")
+            if not isinstance(path, str) or not isinstance(content, str):
+                raise ToolError("write_file needs a text path and text content")
+            target = self._check_write_path(path)
+            payload = {
+                **arguments,
+                "diff": write_diff(
+                    target,
+                    str(target.relative_to(self.workspace)),
+                    content,
+                    secret=self._is_secret(target),
+                ),
+            }
+        elif name == "run_command":
             # Refuse a command the policy does not allow before asking the
             # user, and tell them where an approved command will run.
             self._command_args(arguments.get("command", ""))
@@ -437,13 +456,25 @@ class ToolExecutor:
                         return "\n".join(hits + ["... truncated at 100 hits"])
         return "\n".join(hits) if hits else "(no matches)"
 
-    def _tool_write_file(self, path: str, content: str) -> str:
+    def _check_write_path(self, path: str) -> Path:
+        """The file write_file would write, or ToolError if it may not."""
         target = self._resolve(path)
+        relative = target.relative_to(self.workspace)
         # Files under .git (hooks, config) can make git run programs later,
         # outside any approval.
         # Compared in lower case because Windows paths ignore case.
-        if ".git" in (part.lower() for part in target.relative_to(self.workspace).parts):
+        if ".git" in (part.lower() for part in relative.parts):
             raise ToolError("Writing inside .git is not allowed")
+        if target == self.workspace or target.is_dir():
+            raise ToolError(f"Path is a folder, not a file: {path}")
+        for parent in relative.parents:
+            folder = self.workspace / parent
+            if parent.parts and folder.exists() and not folder.is_dir():
+                raise ToolError(f"Cannot create {path}: {parent} is a file")
+        return target
+
+    def _tool_write_file(self, path: str, content: str) -> str:
+        target = self._check_write_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return f"Wrote {len(content)} characters to {path}"

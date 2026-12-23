@@ -2384,3 +2384,282 @@ class RealDockerTests(unittest.TestCase):
             self.assertNotIn("needle", output)
             self.assertEqual((root / "made.txt").read_text(encoding="utf-8"), "ok")
             self.assertEqual((root / ".env").read_text(encoding="utf-8"), "AI_API_KEY=needle\n")
+
+
+class WriteDiffTests(unittest.TestCase):
+    """The write_file approval shows a diff against the file as it is now."""
+
+    def _ask(self, workspace: Path, path: str, content: str):
+        asked = []
+
+        def approve(agent_id, action, payload):
+            asked.append(payload)
+            return False
+
+        executor = ToolExecutor(workspace, approval_callback=approve)
+        executor.execute("developer", "write_file", {"path": path, "content": content})
+        self.assertEqual(len(asked), 1)
+        return asked[0]
+
+    def test_new_file_is_shown_as_all_added(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = self._ask(Path(tmp), "pkg/new.py", "a = 1\nb = 2\n")
+            diff = payload["diff"]
+            self.assertTrue(diff["new_file"])
+            self.assertEqual((diff["added"], diff["removed"]), (2, 0))
+            self.assertIn("--- /dev/null", diff["text"])
+            self.assertIn("+++ b/pkg/new.py", diff["text"])
+            self.assertIn("+b = 2\n", diff["text"])
+            # The full content is still there.
+            self.assertEqual(payload["content"], "a = 1\nb = 2\n")
+            self.assertFalse((Path(tmp) / "pkg").exists())
+
+    def test_changed_file_shows_only_what_differs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = "".join(f"line {i}\n" for i in range(1, 51))
+            (Path(tmp) / "notes.txt").write_text(old, encoding="utf-8")
+            new = old.replace("line 25\n", "line twenty-five\n")
+            diff = self._ask(Path(tmp), "notes.txt", new)["diff"]
+            self.assertFalse(diff["new_file"])
+            self.assertFalse(diff["unchanged"])
+            self.assertEqual((diff["added"], diff["removed"]), (1, 1))
+            self.assertIn("--- a/notes.txt", diff["text"])
+            self.assertIn("-line 25\n+line twenty-five\n", diff["text"])
+            self.assertIn(" line 22\n", diff["text"])
+            self.assertNotIn("line 10\n", diff["text"])
+            self.assertNotIn("line 40\n", diff["text"])
+
+    def test_same_content_is_marked_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "same.txt").write_text("x\n", encoding="utf-8")
+            diff = self._ask(Path(tmp), "same.txt", "x\n")["diff"]
+            self.assertTrue(diff["unchanged"])
+            self.assertEqual(diff["text"], "")
+
+    def test_missing_final_newline_is_shown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "a.txt").write_text("x\n", encoding="utf-8")
+            diff = self._ask(Path(tmp), "a.txt", "x\ny")["diff"]
+            self.assertIn("+y\n\\ No newline at end of file\n", diff["text"])
+
+    def test_long_diff_is_cut_but_counted_and_content_kept(self):
+        from app.diffs import DIFF_MAX_LINES
+
+        with tempfile.TemporaryDirectory() as tmp:
+            content = "".join(f"row {i}\n" for i in range(DIFF_MAX_LINES * 2))
+            payload = self._ask(Path(tmp), "big.txt", content)
+            diff = payload["diff"]
+            self.assertTrue(diff["truncated"])
+            self.assertEqual(diff["added"], DIFF_MAX_LINES * 2)
+            self.assertEqual(len(diff["text"].splitlines()), DIFF_MAX_LINES)
+            self.assertEqual(diff["omitted_lines"], DIFF_MAX_LINES * 2 + 3 - DIFF_MAX_LINES)
+            self.assertEqual(payload["content"], content)
+
+    def test_current_content_of_a_secret_file_is_not_shown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("API_KEY=old-secret-value\n", encoding="utf-8")
+            diff = self._ask(Path(tmp), ".env", "API_KEY=changeme\n")["diff"]
+            self.assertNotIn("old-secret-value", json.dumps(diff))
+            self.assertIn("Secret file", diff["note"])
+            self.assertEqual((diff["added"], diff["removed"]), (1, 0))
+
+    def test_binary_file_is_not_diffed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0")
+            diff = self._ask(Path(tmp), "logo.png", "text\n")["diff"]
+            self.assertIn("binary", diff["note"])
+            self.assertEqual(diff["removed"], 0)
+
+    @unittest.skipIf(os.name == "nt", "Windows writes CRLF itself")
+    def test_crlf_to_lf_is_noted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "w.txt").write_bytes(b"a\r\nb\r\n")
+            diff = self._ask(Path(tmp), "w.txt", "a\nb\n")["diff"]
+            self.assertFalse(diff["unchanged"])
+            self.assertIn("CRLF", diff["note"])
+
+    def test_refused_paths_are_never_shown_for_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "folder").mkdir()
+            (root / "file.txt").write_text("x", encoding="utf-8")
+            asked = []
+            executor = ToolExecutor(root, approval_callback=lambda *args: asked.append(args) or True)
+            for path in ("../outside.txt", ".git/config", "folder", ".", "file.txt/child.txt"):
+                with self.assertRaises(ToolError, msg=path):
+                    executor.execute("developer", "write_file", {"path": path, "content": "x"})
+            with self.assertRaises(ToolError):
+                executor.execute("developer", "write_file", {"path": "a.txt", "content": 5})
+            self.assertEqual(asked, [])
+
+    def test_approved_write_still_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executor = ToolExecutor(Path(tmp), approval_callback=lambda *_: True)
+            executor.execute("developer", "write_file", {"path": "sub/a.txt", "content": "hi\n"})
+            self.assertEqual((Path(tmp) / "sub" / "a.txt").read_text(encoding="utf-8"), "hi\n")
+
+    def test_dashboard_draws_the_diff(self):
+        from app.dashboard import DASHBOARD_HTML
+
+        self.assertIn("approvalBody(a)", DASHBOARD_HTML)
+        self.assertIn('class="diff"', DASHBOARD_HTML)
+        self.assertIn("Toàn bộ nội dung mới", DASHBOARD_HTML)
+
+
+class TimingSummaryTests(unittest.TestCase):
+    def test_summary_adds_up_and_lists_slowest_first(self):
+        from app import timing
+
+        events = [
+            {"id": 1, "type": "MODEL_CALL_FINISHED", "agent_id": "po",
+             "data": {"turn": 0, "duration_ms": 1200, "retry_wait_ms": 0}},
+            {"id": 2, "type": "MODEL_CALL_FINISHED", "agent_id": "developer",
+             "data": {"turn": 0, "duration_ms": 5000, "retry_wait_ms": 2000, "attempts": 2}},
+            {"id": 3, "type": "TOOL_CALL_FINISHED", "agent_id": "developer",
+             "data": {"tool": "run_command", "turn": 0, "duration_ms": 3000, "approval_wait_ms": 60000}},
+            {"id": 4, "type": "TOOL_CALL_ERROR", "agent_id": "developer",
+             "data": {"tool": "read_file", "turn": 0, "duration_ms": 4, "approval_wait_ms": None}},
+            {"id": 5, "type": "TOOL_CALL_REPLAYED", "agent_id": "developer",
+             "data": {"tool": "write_file"}},
+            {"id": 6, "type": "AGENT_FINISHED", "agent_id": "developer",
+             "data": {"timing": {"wall_ms": 68100}}},
+        ]
+        summary = timing.summarize(events)
+        dev = summary["agents"]["developer"]
+        self.assertEqual((dev["model_ms"], dev["model_calls"]), (5000, 1))
+        self.assertEqual((dev["tool_ms"], dev["tool_calls"]), (3004, 2))
+        self.assertEqual(dev["approval_wait_ms"], 60000)
+        self.assertEqual(dev["retry_wait_ms"], 2000)
+        self.assertEqual(dev["active_ms"], 8004)
+        self.assertEqual(dev["step_ms"], 68100)
+        self.assertIsNone(summary["agents"]["po"]["step_ms"])
+        self.assertEqual(summary["total"]["active_ms"], 9204)
+        self.assertEqual(summary["total"]["model_calls"], 2)
+        self.assertEqual([c["duration_ms"] for c in summary["slowest"]], [5000, 3000, 1200, 4])
+        self.assertEqual(summary["slowest"][1]["tool"], "run_command")
+        self.assertTrue(summary["slowest"][3]["error"])
+        self.assertEqual(len(timing.summarize(events, limit=2)["slowest"]), 2)
+
+
+class SlowDeveloper(ScriptedDeveloper):
+    """ScriptedDeveloper whose developer model calls take ``delay`` seconds."""
+
+    def __init__(self, delay=0.05, **kwargs):
+        super().__init__(**kwargs)
+        self.delay = delay
+
+    def chat(self, messages, tools=None, on_activity=None):
+        if agent_of(messages) == "developer":
+            time.sleep(self.delay)
+            if on_activity:
+                on_activity(10, True)
+        return super().chat(messages, tools, on_activity)
+
+
+class WorkflowTimingTests(CrashTestCase):
+    def test_model_tool_and_step_times_are_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+
+            def slow_command(executor, command):
+                time.sleep(0.05)
+                return "tests passed"
+
+            manager = WorkflowManager(settings)
+            manager.provider = SlowDeveloper()
+            with mock.patch.object(ToolExecutor, "_tool_run_command", autospec=True, side_effect=slow_command):
+                run = manager.create_run("Fix the crash", workflow="bugfix")
+                deadline = time.time() + 15
+                while time.time() < deadline:
+                    detail = manager.get_run_detail(run["id"])
+                    pending = [a for a in detail["approvals"] if a["status"] == "pending"]
+                    if pending:
+                        time.sleep(0.3)  # the user takes a moment
+                        manager.decide_approval(run["id"], pending[0]["id"], "approved")
+                    if detail["status"] in {"completed", "failed", "cancelled"}:
+                        break
+                    time.sleep(0.02)
+            detail = manager.get_run_detail(run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+
+            model = [e for e in detail["events"]
+                     if e["type"] == "MODEL_CALL_FINISHED" and e["agent_id"] == "developer"]
+            self.assertEqual([e["data"]["turn"] for e in model], [0, 1, 2])
+            for event in model:
+                self.assertGreaterEqual(event["data"]["duration_ms"], 40)
+                self.assertEqual(event["data"]["attempts"], 1)
+                self.assertTrue(event["data"]["streaming"])
+                self.assertIsNotNone(event["data"]["first_data_ms"])
+                self.assertIn("usage", event["data"])
+
+            tools = {e["data"]["tool"]: e["data"] for e in detail["events"]
+                     if e["type"] == "TOOL_CALL_FINISHED" and e["agent_id"] == "developer"}
+            command = tools["run_command"]
+            self.assertGreaterEqual(command["duration_ms"], 40)
+            # Waiting for the user is counted apart from the command itself.
+            self.assertGreaterEqual(command["approval_wait_ms"], 250)
+            self.assertLess(command["duration_ms"], command["approval_wait_ms"])
+
+            finished = next(e for e in detail["events"]
+                            if e["type"] == "AGENT_FINISHED" and e["agent_id"] == "developer")
+            step = finished["data"]["timing"]
+            self.assertEqual((step["model_calls"], step["tool_calls"]), (3, 2))
+            self.assertGreaterEqual(step["wall_ms"], step["active_ms"] + step["approval_wait_ms"] - 100)
+
+            summary = detail["timing"]["agents"]["developer"]
+            self.assertEqual(summary["model_calls"], 3)
+            self.assertEqual(summary["tool_calls"], 2)
+            self.assertEqual(summary["step_ms"], step["wall_ms"])
+            self.assertIn("investigator", detail["timing"]["agents"])
+            slowest = detail["timing"]["slowest"]
+            self.assertEqual(slowest, sorted(slowest, key=lambda c: c["duration_ms"], reverse=True))
+            self.assertEqual(slowest[0]["agent_id"], "developer")
+
+    def test_retries_are_part_of_the_model_call_time(self):
+        from app.provider import ChatResult, ProviderError
+
+        class Flaky:
+            def __init__(self):
+                self.calls = 0
+
+            def chat(self, messages, tools=None):
+                self.calls += 1
+                if self.calls <= 2:
+                    raise ProviderError("busy", retryable=True, status=503)
+                return ChatResult(content="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            manager.provider = Flaky()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            first = next(e for e in detail["events"] if e["type"] == "MODEL_CALL_FINISHED")
+            self.assertEqual(first["data"]["attempts"], 3)
+            self.assertIn("retry_wait_ms", first["data"])
+            self.assertIsNone(first["data"]["first_data_ms"])
+
+    def test_resumed_step_counts_each_call_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp))
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="tests passed"):
+                run_id = self._run_until_crash(settings, SlowDeveloper(crash_on_turn=2))
+                manager = self._restart(settings, SlowDeveloper())
+                before = manager.get_run_detail(run_id)["timing"]["agents"]["developer"]
+                self.assertEqual((before["model_calls"], before["tool_calls"]), (2, 2))
+                self.assertIsNone(before["step_ms"])
+                manager.resume_run(run_id)
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            developer = detail["timing"]["agents"]["developer"]
+            # Two calls from before the crash, one new; replays add nothing.
+            self.assertEqual((developer["model_calls"], developer["tool_calls"]), (3, 2))
+            self.assertGreaterEqual(developer["model_ms"], 3 * 40)
+            finished = next(e for e in detail["events"]
+                            if e["type"] == "AGENT_FINISHED" and e["agent_id"] == "developer")
+            step = finished["data"]["timing"]
+            self.assertEqual((step["model_calls"], step["replayed_model_calls"]), (1, 2))
+            self.assertEqual((step["tool_calls"], step["replayed_tool_calls"]), (0, 2))
+            durations = [e["data"]["duration_ms"] for e in manager.store.list_events(run_id)
+                         if e["type"] == "MODEL_CALL_FINISHED" and e["agent_id"] == "developer"]
+            self.assertEqual(len(durations), 3)

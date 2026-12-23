@@ -24,7 +24,7 @@ Mục tiêu: dùng hằng ngày ở công ty một cách an toàn.
 - Thêm cấu hình profile Company rõ ràng.
 - Chặn đọc file secret mặc định. (Đã có cho tool file và git tool.)
 - Allowlist lệnh build/test thường dùng. (Đã có, cùng Docker sandbox tùy chọn cho `run_command`.)
-- Hiển thị diff trước/sau khi Developer sửa file.
+- Hiển thị diff trước/sau khi Developer sửa file. (Đã có: thẻ duyệt `write_file` hiện diff so với file hiện tại.)
 - Nối MCP công ty từng server một.
 - Nạp skill công ty theo vai trò.
 - Lưu log/session riêng trong môi trường công ty.
@@ -77,6 +77,6 @@ Còn lại:
 - Audit log đầy đủ.
 - Khôi phục run sau restart. (Đã có: run dở chuyển sang `interrupted`, Resume chạy tiếp từ giữa bước dở nhờ nhật ký bước, snapshot workspace bằng git, tùy chọn tự Resume.)
 - Quản lý session/project/profile.
-- Báo cáo token, thời gian, chi phí và chất lượng.
+- Báo cáo token, thời gian, chi phí và chất lượng. (Token và thời gian từng lần gọi model/tool đã có trên dashboard.)
 - Bộ test tích hợp với provider giả lập tool calling.
 - Đóng gói Windows dễ chạy, ví dụ script khởi động hoặc executable.
