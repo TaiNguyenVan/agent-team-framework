@@ -1,331 +1,218 @@
 # Agile Agent Team Framework
 
+**English** · [Tiếng Việt](README.vi.md)
+
 [![Tests](https://github.com/TaiNguyenVan/agent-team-framework/actions/workflows/tests.yml/badge.svg)](https://github.com/TaiNguyenVan/agent-team-framework/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Version **0.1.0**: bộ khung chạy một nhóm AI agent theo mô hình agile team nhỏ trên máy local, có dashboard và bước phê duyệt của con người cho mọi hành động có tác dụng phụ.
+Version **0.2.0**: a small agile team of AI agents that works through a task on your own machine, with a dashboard and a human approval step for every action with side effects.
 
-Mục tiêu của version này là một hệ **chạy được ngay**, dễ đọc code và dễ mở rộng dần. Toàn bộ viết bằng Python thuần, không cần thư viện ngoài.
+It is meant to run right away, to be easy to read, and to grow step by step. Everything is plain Python with no third-party packages.
 
-## Tính năng
+## Features
 
-- Team 13 agent theo vai trò:
+- A team of 13 role agents:
   - Product Owner + Scrum Master
   - Architect + Tech Lead
   - Developer + Researcher / Analyzer / Investigator
   - Tester + Unit Test / Integration Test / System Test
   - QA
-- Ba workflow có sẵn: `feature`, `bugfix` và `code-review` (chỉ đọc, review một thay đổi git như `main...dev`)
-- Dashboard tối thiểu để giao việc, xem trạng thái agent, xem event/output và phê duyệt tool
-- HTTP API local, có SSE cho event và tài liệu OpenAPI
-- Mock mode để chạy thử toàn bộ workflow mà không gọi AI thật
-- Provider tương thích OpenAI (`/v1/chat/completions`) để nối với bất kỳ endpoint nào hỗ trợ chuẩn này
-- Tool đọc, tìm, ghi file và chạy lệnh trong một workspace giới hạn; ghi file và chạy lệnh phải được phê duyệt
-- Tool git chỉ đọc (`git_diff`, `git_log`, `git_show`) cho workflow review
-- SQLite (WAL, ghi bền) lưu run, event, approval, checkpoint sau mỗi agent và nhật ký của bước đang chạy
-- Retry có giãn cách khi gọi model lỗi tạm thời; run lỗi, bị hủy hoặc bị ngắt do server chết có thể Resume, chạy tiếp từ giữa bước dở mà không gọi lại model, không chạy lại tool và không hỏi lại approval đã có
-- Snapshot workspace bằng git sau mỗi bước (khi workspace là git repo), Resume có thể khôi phục về snapshot sạch gần nhất; tùy chọn tự Resume khi khởi động
-- Streaming từ model và heartbeat: dashboard hiện "tín hiệu cuối N giây trước" và cảnh báo khi agent có thể bị treo
+- Three workflows: `feature`, `bugfix` and `code-review` (read-only review of a git change such as `main...dev`)
+- A minimal dashboard to start runs, follow each agent, read events and outputs, and approve tools
+- A local HTTP API with Server-Sent Events and an OpenAPI description
+- Mock mode, to run every workflow without calling a model
+- An OpenAI-compatible provider (`/v1/chat/completions`) and an Anthropic (Claude) provider
+- A model and provider per role (`AGENT_MODELS`), for example a cheap model for the Product Owner and a strong one for the Developer
+- Tools from MCP servers, declared in a JSON file, with no code changes
+- Researcher, Analyzer and Investigator run at the same time, and so do the three test steps; a workspace lock keeps two runs from overwriting each other's files
+- A fix loop: when a test or QA step reports `VERDICT: FAIL`, the work goes back to the Developer
+- Tools to list, read, search and write files and to run commands inside one workspace; writes and commands wait for approval
+- Read-only git tools (`git_diff`, `git_log`, `git_show`) for reviews
+- SQLite (WAL, durable writes) for runs, events, approvals, a checkpoint after each step and a journal of the step in progress
+- Retries with backoff for temporary model errors; failed, cancelled or interrupted runs can be resumed from the middle of a step without calling the model again, rerunning tools or asking for approvals already given
+- Git snapshots of the workspace after each step (when the workspace is a git repository), so a resume can restore a clean state; optional automatic resume at startup
+- Streaming and a heartbeat: the dashboard shows when data last arrived and warns when an agent may be stuck
+- Token counts and timing per agent, per model and per run
+- A quality eval on recorded model answers that runs in CI
 
-> Đây là **khung v0.1**, chưa phải sản phẩm hoàn thiện. Xem phần [Giới hạn v0.1](#giới-hạn-v01).
+> This is **version 0.2**, not a finished product. See [Limits](#limits).
 
-## Yêu cầu
+## Requirements
 
-- Python 3.11 trở lên
-- Không cần cài thư viện ngoài
-- Windows, macOS hoặc Linux
+- Python 3.11 or later
+- No third-party packages
+- Windows, macOS or Linux
 
-Kiểm tra Python:
+On Windows, if `python` is missing or points to Python 2, use `py -3` instead of `python` below.
+
+## Install
+
+With pip (it installs nothing else):
 
 ```bash
-python --version
+pip install git+https://github.com/TaiNguyenVan/agent-team-framework.git@v0.2.0
+agent-team --version
+agent-team serve --mock --workspace ./my-project
 ```
 
-Trên Windows, nếu `python` không chạy hoặc trỏ tới Python 2, dùng `py -3` thay cho `python` trong các lệnh bên dưới.
+`agent-team` starts the dashboard (`agent-team serve`) or the eval (`agent-team eval`); `python -m agent_team` does the same. Installed with pip, the package is named `agent_team`.
 
-## Cài đặt
+Or run it straight from the source, with nothing to install:
 
 ```bash
 git clone https://github.com/TaiNguyenVan/agent-team-framework.git
 cd agent-team-framework
+python main.py
 ```
 
-Không có bước build hay cài dependency.
+## Quick start in mock mode
 
-## Chạy nhanh bằng mock mode
-
-Mock mode không gọi AI thật. Nó dùng để kiểm tra workflow, dashboard và approval.
-
-### Windows PowerShell
+Mock mode calls no model. Use it to try the workflows, the dashboard and approvals.
 
 ```powershell
+# Windows PowerShell
 $env:AGENT_MOCK = "1"
 python main.py
 ```
 
-### macOS/Linux
-
 ```bash
+# macOS / Linux
 AGENT_MOCK=1 python3 main.py
 ```
 
-Mở trình duyệt tại `http://127.0.0.1:8765/`, nhập một yêu cầu, chọn workflow rồi bấm **Run agent team**. Khi Developer muốn ghi file demo, dashboard sẽ hiện thẻ approval với diff so với file hiện tại (toàn bộ nội dung mới mở được ngay bên dưới). Bấm **Approve** để workflow chạy tiếp. Mỗi agent và cả run hiện thời gian gọi model và tool, cùng các lần gọi chậm nhất.
+Open `http://127.0.0.1:8765/`, type a request, pick a workflow and press **Run agent team**. When the Developer wants to write its demo file, the dashboard shows an approval card with a diff against the current file. Press **Approve** and the workflow goes on.
 
-Chạy lệnh từ thư mục gốc của repo, vì workspace mặc định (`workspace-demo`) và database (`data/agent-team.db`) là đường dẫn tương đối.
+Run from the repository root (or pass `--workspace` and `--db` to `agent-team serve`): the default workspace (`workspace-demo`) and database (`data/agent-team.db`) are relative paths.
 
-## Chạy với một endpoint AI tương thích OpenAI
+## Using a model
 
-Đặt base URL, model và API key qua biến môi trường. Không ghi key vào code, README, Git hoặc dashboard.
+### An OpenAI-compatible endpoint
 
-### Windows PowerShell
+Set the base URL, model and key in the environment. Never put the key in code, in git or in the dashboard.
 
 ```powershell
-$env:AGENT_MOCK = "0"
+# Windows PowerShell
 $env:AI_BASE_URL = "https://your-endpoint.example.com/v1"
 $env:AI_MODEL = "your-model-id"
-
 $secureKey = Read-Host "AI API key" -AsSecureString
 $env:AI_API_KEY = [System.Net.NetworkCredential]::new("", $secureKey).Password
-
-$env:AGENT_WORKSPACE = "workspace-demo"
 python main.py
 ```
 
-Xóa key khỏi phiên làm việc sau khi dùng xong:
-
-```powershell
-Remove-Item Env:AI_API_KEY
-```
-
-### macOS/Linux
-
 ```bash
-export AGENT_MOCK=0
+# macOS / Linux
 export AI_BASE_URL="https://your-endpoint.example.com/v1"
 export AI_MODEL="your-model-id"
 read -rs AI_API_KEY && export AI_API_KEY
-
 python3 main.py
 ```
 
-Lưu ý về `AI_BASE_URL`:
+The base URL usually ends in `/v1`; the provider adds `/chat/completions` (a pasted `.../v1/chat/completions` is trimmed). Use `https://` where you can: the key and the prompts, including workspace code, go over the network.
 
-- Base URL thường kết thúc bằng `/v1`; provider tự thêm `/chat/completions`.
-- Nếu bạn dán cả `.../v1/chat/completions`, phần `/chat/completions` sẽ được bỏ tự động.
-- Nếu gặp lỗi 404 với `https://HOST:PORT`, thử thêm `/v1`.
-- Dùng `https://` khi endpoint hỗ trợ, vì key và prompt (gồm code trong workspace) đi qua mạng.
+### Claude (Anthropic)
 
-## Mỗi vai trò một model
-
-Mặc định mọi agent dùng cùng một model. `AGENT_MODELS` cho từng agent một model và provider riêng, ví dụ model rẻ cho PO và Scrum Master, model mạnh cho Developer:
-
-```powershell
-$env:AI_BASE_URL = "https://your-endpoint.example.com/v1"
-$env:AI_API_KEY = "..."
-$env:AI_MODEL = "deepseek-coder"            # model mặc định
-$env:ANTHROPIC_API_KEY = "..."              # chỉ cần khi có agent dùng Claude
-$env:AGENT_MODELS = "po=deepseek-chat,scrum-master=deepseek-chat,developer=anthropic:claude-opus-5-6"
-py -3 main.py
+```bash
+export AI_PROVIDER=anthropic
+export ANTHROPIC_API_KEY=...        # from the Claude Console
+python3 main.py
 ```
 
-Mỗi mục là `agent=model` (provider mặc định) hoặc `agent=provider:model`; `*=...` đặt model cho mọi agent không được liệt kê. Provider:
+The default model is `claude-opus-5-6` (`ANTHROPIC_MODEL`), with `ANTHROPIC_EFFORT=medium`. See [docs/configuration.md](docs/configuration.md) for the other `ANTHROPIC_*` settings.
 
-- `openai`: endpoint tương thích OpenAI (`AI_BASE_URL`, `AI_API_KEY`).
-- `anthropic`: Claude qua Anthropic Messages API (`ANTHROPIC_API_KEY`, hoặc `ANTHROPIC_AUTH_TOKEN` cho token dạng Bearer). Lấy API key trong Claude Console.
-- `mock`: mock provider.
-- Tên khác, ví dụ `local`: một endpoint nữa, cấu hình bằng `AGENT_PROVIDER_LOCAL_KIND` (`openai` hoặc `anthropic`), `AGENT_PROVIDER_LOCAL_BASE_URL`, `AGENT_PROVIDER_LOCAL_API_KEY`. Hữu ích khi model rẻ chạy ở một server khác, ví dụ Ollama.
+### A model per role
 
-`AI_PROVIDER=anthropic` thì Claude là provider mặc định: chỉ cần `ANTHROPIC_API_KEY`, không cần `AI_BASE_URL`. Server không khởi động nếu một provider được dùng mà chưa có key, và `AGENT_MODELS` có tên agent không tồn tại.
+```bash
+export AGENT_MODELS="po=deepseek-chat,scrum-master=deepseek-chat,developer=anthropic:claude-opus-5-6"
+```
 
-Dashboard hiện model trên thẻ từng agent và số token theo từng model trong panel Run. `GET /api/runs/{id}` trả `models` (model của từng agent) và `token_usage.by_model`.
+Each entry is `agent=model` (default provider) or `agent=provider:model`; `*=...` sets every agent not listed. Providers are `openai`, `anthropic`, `mock`, or a name of your own configured with `AGENT_PROVIDER_<NAME>_KIND`, `_BASE_URL` and `_API_KEY` (for example a local Ollama for cheap roles). The dashboard shows each agent's model and the tokens per model.
 
-### Provider Anthropic
+## Tools from MCP servers
 
-- Gọi `POST {ANTHROPIC_BASE_URL}/v1/messages` với `anthropic-version: 2026-10-21`, stream mặc định (`AGENT_STREAM`).
-- Model mặc định `claude-opus-5-6` (`ANTHROPIC_MODEL`). `ANTHROPIC_EFFORT` (`low`, `medium`, `high`, `xhigh`, `max`; mặc định `medium`) chỉnh mức suy nghĩ; `off` để không gửi.
-- `max_tokens` là `ANTHROPIC_MAX_TOKENS` (64000) khi stream, `ANTHROPIC_MAX_TOKENS_NO_STREAM` (16000) khi không.
-- Với các model hỗ trợ, yêu cầu bị từ chối vì phân loại an toàn được API tự chạy lại trên model khác (`fallbacks: "default"`); `ANTHROPIC_FALLBACKS=0` để tắt. Yêu cầu vẫn bị từ chối thì bước đó lỗi, không thử lại.
-- Không gửi `temperature`: API version này không nhận.
-- Khối suy nghĩ (thinking) của Claude được gửi lại nguyên vẹn cùng kết quả tool trong cùng bước, và lưu vào nhật ký bước để Resume gửi lại đúng lịch sử.
-- HTTP 429, 5xx và 529 (quá tải) được thử lại như mọi provider.
+Point `AGENT_MCP_CONFIG` at a JSON `mcpServers` file (the shape many MCP clients use) and the agents it names get those servers' tools, over stdio or Streamable HTTP:
 
-## Tool từ MCP server
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}"},
+      "agents": ["researcher", "analyzer"],
+      "read_only": ["search_code", "get_file_contents"]
+    }
+  }
+}
+```
 
-Đặt `AGENT_MCP_CONFIG` trỏ tới một file JSON `mcpServers` (cùng dạng nhiều MCP client dùng) để agent dùng tool của MCP server, qua stdio hoặc Streamable HTTP. Mọi tool MCP phải duyệt trừ tool bạn liệt kê trong `read_only`, và trường `agents` chọn agent nào được dùng server nào. Xem [docs/mcp.md](docs/mcp.md).
+Every MCP tool waits for approval unless you list it under `read_only`. See [docs/mcp.md](docs/mcp.md).
 
-## Cấu hình
+## Workflows
 
-Mọi cấu hình đến từ biến môi trường; file `.env` không được tự đọc.
-
-| Biến | Mặc định | Ý nghĩa |
+| Workflow | Agents | Result |
 |---|---|---|
-| `AGENT_MOCK` | Tự suy ra | `1` dùng mock, `0` gọi AI thật. Mặc định là mock, trừ khi đã đặt cả base URL và API key |
-| `AI_BASE_URL` | Rỗng | Base URL của endpoint tương thích OpenAI |
-| `AI_API_KEY` | Rỗng | API key, chỉ đặt trong shell hoặc secret store |
-| `AI_MODEL` | `deepseek-coder` | Model ID gửi tới endpoint |
-| `AGENT_HOST` | `127.0.0.1` | Địa chỉ server. Chỉ chấp nhận loopback (`127.0.0.1`, `localhost`, `::1`) |
-| `AGENT_PORT` | `8765` | Cổng dashboard/API |
-| `AGENT_WORKSPACE` | `workspace-demo` | Thư mục agent được phép đọc/ghi |
-| `AGENT_DB` | `data/agent-team.db` | File SQLite |
-| `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự từ chối |
-| `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng gọi tool tối đa cho một agent. Sau vòng cuối, model được gọi thêm một lần để viết handoff từ mọi kết quả tool; tool nó còn gọi trong lần này không được chạy (`TOOL_CALLS_SKIPPED`) và handoff có ghi chú là có thể chưa xong |
-| `AGENT_MAX_FIX_ATTEMPTS` | `3` | Số lần một run được quay lại Developer để sửa khi bước test hoặc QA báo `VERDICT: FAIL` (QA báo `NO-GO` cũng tính). Hết số lần mà vẫn FAIL thì run dừng với trạng thái `failed`. `0` là không sửa: FAIL đầu tiên làm run dừng luôn |
-| `AGENT_REQUEST_TIMEOUT` | `180` | Số giây tối đa không nhận được dữ liệu nào từ AI. Khi streaming, tính từ lần cuối nhận dữ liệu chứ không phải tổng thời gian; khi không streaming, cả câu trả lời phải về trong thời gian này |
-| `AGENT_STREAM` | `1` | Yêu cầu endpoint stream câu trả lời. Endpoint không hỗ trợ thì tự gọi lại không streaming. `0` để tắt |
-| `AGENT_MAX_RETRIES` | `3` | Số lần thử lại khi gọi model lỗi tạm thời (lỗi mạng, timeout, HTTP 408, 429, 5xx). `0` là không thử lại |
-| `AGENT_RETRY_BASE_DELAY` | `2` | Số giây chờ trước lần thử lại đầu, tăng gấp đôi mỗi lần, có jitter |
-| `AGENT_RETRY_MAX_DELAY` | `60` | Số giây chờ tối đa giữa hai lần thử lại |
-| `AGENT_STUCK_AFTER` | `90` | Dashboard cảnh báo agent có thể bị treo khi không nhận được dữ liệu từ model quá số giây này |
-| `AGENT_MAX_RUN_TOKENS` | `0` | Số token tối đa một run được dùng, cộng mọi agent. Chạm mức này thì run dừng với trạng thái `failed`. `0` là không giới hạn |
-| `AGENT_SNAPSHOTS` | `1` | Snapshot workspace bằng git trước run và sau mỗi bước, khi workspace là thư mục gốc của một git repo. Không đụng tới branch, index hay file của bạn. `0` để tắt |
-| `AGENT_AUTO_RESUME` | `0` | `1` để server tự Resume các run bị ngắt (`interrupted`) khi khởi động lại, khỏi phải bấm. Không tự khôi phục workspace |
-| `AGENT_AUTO_RESUME_MAX` | `3` | Một run được tự Resume tối đa bấy nhiêu lần, để bước làm sập server không lặp mãi |
-| `AGENT_COMMAND_ALLOW` | Danh sách mặc định | Chương trình `run_command` được chạy, cách nhau bằng dấu phẩy. `+cargo,rustup` thêm vào danh sách mặc định, `pytest,npm` thay hẳn, `*` cho mọi chương trình không bị chặn |
-| `AGENT_COMMAND_DENY` | Danh sách mặc định | Lệnh luôn bị chặn, kể cả khi allow là `*`. Một mục có thể là chương trình (`curl`) hoặc chương trình và lệnh con (`git push`). `+make` thêm vào danh sách mặc định |
-| `AGENT_COMMAND_TIMEOUT` | `120` | Số giây tối đa cho một lệnh |
-| `AGENT_SANDBOX` | Rỗng | `docker` để chạy mỗi lệnh trong container Docker riêng của run. Rỗng hoặc `host` là chạy trên máy này |
-| `AGENT_SANDBOX_REQUIRE` | `0` | `1` để từ chối chạy lệnh khi đã chọn Docker mà Docker không dùng được, thay vì chạy trên máy này |
-| `AGENT_SANDBOX_IMAGE` | `python:3.12-slim` | Image của container. Image phải có sẵn công cụ project cần (Node, git...) |
-| `AGENT_SANDBOX_NETWORK` | `off` | `on` cho container ra mạng (Docker network `bridge`), hoặc tên một Docker network. Mặc định không có mạng |
-| `AGENT_SANDBOX_MEMORY` | `1g` | Giới hạn RAM của container |
-| `AGENT_SANDBOX_CPUS` | `1` | Số CPU container được dùng |
-| `AGENT_SANDBOX_PIDS` | `256` | Số tiến trình tối đa trong container |
-| `AGENT_SANDBOX_USER` | Tự chọn | User chạy lệnh trong container. Mặc định là uid:gid của bạn trên Linux/macOS, `1000:1000` trên Windows |
+| `feature` (default) | The whole team, Product Owner to QA; Researcher, Analyzer and Investigator run at the same time, and so do the three test steps | QA's go/no-go |
+| `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Root cause, fix and regression test |
+| `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Findings by severity and a review verdict |
 
-Chi tiết: [`docs/configuration.md`](docs/configuration.md)
+`code-review` is read-only and needs a git `target` (such as `main...dev`) in a workspace that is the root of a git repository. Two runs that write never run at the same time on one workspace: the second waits (`queued`) until the first is done.
 
-## Workflow
+## Quality eval
 
-| Workflow | Agent tham gia | Kết quả |
-|---|---|---|
-| `feature` (mặc định) | Toàn bộ team, từ PO tới QA; Researcher, Analyzer, Investigator chạy cùng lúc, ba bước test cũng vậy | Đánh giá go/no-go của QA |
-| `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Nguyên nhân gốc, bản sửa, test hồi quy |
-| `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Danh sách vấn đề theo mức độ và kết luận review |
+`agent-team eval` (or `python -m app.evals`) replays recorded model answers for a few sample tasks with criteria, and reports a score per label (model or prompt version), how often the test and QA steps wrote a `VERDICT:` line, tokens and fix attempts. `--record <label>` records a new label against the configured model. The committed recordings come from the mock provider. See [docs/evals.md](docs/evals.md).
 
-Hai run có ghi file không chạy cùng lúc trên một workspace: run sau chờ (`queued`) tới khi run trước xong. `AGENT_PARALLEL=0` tắt chạy song song.
-
-Workflow `code-review` chỉ đọc và cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
-
-## Chạy test
+## Tests
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-Chạy một test:
+GitHub Actions runs the tests on Ubuntu and Windows with Python 3.11 and 3.12 for every push and pull request to `main`, runs the eval on the committed recordings, and checks `pip install .` and the `agent-team` command. CI always uses mock mode and needs no secrets.
 
-```bash
-python -m unittest tests.test_framework.ToolTests.test_path_traversal_is_blocked
-```
-
-Test kiểm tra cấu trúc team và workflow, giới hạn workspace (path traversal, symlink, thư mục `.git`), approval, bảo vệ API local (host, origin, content type), tool git, và chạy hết các workflow ở mock mode.
-
-### CI
-
-Eval chất lượng chạy vài task mẫu có tiêu chí trên câu trả lời model đã ghi lại, để so model và prompt mà không tốn token: `python -m app.evals`. Xem [docs/evals.md](docs/evals.md).
-
-GitHub Actions chạy toàn bộ test trên Ubuntu và Windows với Python 3.11 và 3.12 cho mỗi push và pull request vào `main`. CI luôn dùng mock mode và không cần secret nào. Xem [`.github/workflows/tests.yml`](.github/workflows/tests.yml).
-
-## API nhanh
-
-Health check:
+## API
 
 ```bash
 curl http://127.0.0.1:8765/health
-```
-
-Danh sách agent và workflow:
-
-```bash
-curl http://127.0.0.1:8765/api/agents
-curl http://127.0.0.1:8765/api/workflows
-```
-
-Tạo run (mọi POST phải gửi `Content-Type: application/json`):
-
-```bash
 curl -X POST http://127.0.0.1:8765/api/runs \
   -H "Content-Type: application/json" \
-  -d '{"task": "Thêm tính năng health check và viết test", "workflow": "feature"}'
+  -d '{"task": "Add a health check and test it", "workflow": "feature"}'
 ```
 
-PowerShell:
+The full API (runs, events, SSE stream, approvals, cancel, resume, MCP status) is in [docs/api.md](docs/api.md), and a running server serves `http://127.0.0.1:8765/openapi.json` and `http://127.0.0.1:8765/docs`.
 
-```powershell
-$body = @{ task = "Thêm tính năng health check và viết test"; workflow = "feature" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/runs -ContentType "application/json" -Body $body
-```
+## Security
 
-Các endpoint khác: `GET /api/runs`, `GET /api/runs/{id}`, `GET /api/runs/{id}/events`, `GET /api/runs/{id}/stream` (SSE), `POST /api/runs/{id}/approve`, `POST /api/runs/{id}/cancel`.
+- The API has no authentication, so the server only listens on a loopback address and refuses requests whose `Host` or `Origin` is not local, and POST requests that are not JSON. Do not expose it to a network.
+- Agents read and write only inside `AGENT_WORKSPACE`; symlinks out of it and paths inside `.git/` are refused.
+- `write_file`, `run_command` and MCP tools not listed as read-only always wait for approval. `run_command` runs only allowed programs (test, build and package tools; no shells, `curl` or `git push`) inside the workspace. `AGENT_SANDBOX=docker` runs each run's commands in a container that sees only the workspace, with no network and no secrets.
+- Agents cannot read secret files such as `.env`, `*.pem`, `*.key`, `id_rsa`, `.ssh/` or `.aws/`; they are also left out of listings, searches and git diffs. Commands and MCP servers do not get environment variables that look like secrets.
+- API keys are read from the environment only and never written to the database, the event log or the dashboard.
 
-- Tài liệu API đầy đủ: [`docs/api.md`](docs/api.md)
-- OpenAPI JSON khi server đang chạy: `http://127.0.0.1:8765/openapi.json`
-- Trang tài liệu local: `http://127.0.0.1:8765/docs`
+Details: [docs/security.md](docs/security.md).
 
-## Cấu trúc thư mục
+## Documentation
 
-```text
-agent-team-framework/
-├── main.py                 # Điểm khởi động server
-├── app/
-│   ├── agents.py           # Định nghĩa team và quan hệ primary/subagent
-│   ├── workflows.py        # Workflow: feature, bugfix, code-review
-│   ├── workflow.py         # Điều phối agent, vòng gọi tool, approval
-│   ├── config.py           # Đọc cấu hình từ biến môi trường
-│   ├── provider.py         # Mock provider + provider tương thích OpenAI
-│   ├── anthropic_provider.py # Provider Anthropic (Claude)
-│   ├── routing.py          # Model và provider của từng agent (AGENT_MODELS)
-│   ├── mcp.py              # MCP client: tool từ MCP server (AGENT_MCP_CONFIG)
-│   ├── locks.py            # Khóa workspace giữa các run
-│   ├── tools.py            # Tool file/shell/git có giới hạn workspace và approval
-│   ├── store.py            # SQLite: runs/events/approvals
-│   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs
-│   ├── dashboard.py        # Dashboard HTML/CSS/JS tối thiểu
-│   ├── evals.py            # Eval chất lượng: python -m app.evals
-│   ├── replay.py           # Ghi lại và phát lại câu trả lời model
-│   └── openapi.py          # Mô tả OpenAPI
-├── docs/                   # Kiến trúc, team, API, code, cấu hình, bảo mật, roadmap
-├── evals/                  # Task mẫu (cases/) và câu trả lời đã ghi (recordings/)
-├── tests/
-│   └── test_framework.py
-├── workspace-demo/         # Workspace mặc định cho agent
-├── .github/workflows/
-│   └── tests.yml           # CI
-├── LICENSE
-└── README.md
-```
+The documentation is in Vietnamese:
 
-## Bảo mật
-
-- API không có xác thực, nên server chỉ chạy trên địa chỉ loopback và từ chối request có `Host` hoặc `Origin` không phải local, cũng như POST không phải JSON. Không mở server ra mạng khi chưa thêm xác thực.
-- Agent chỉ đọc/ghi trong `AGENT_WORKSPACE`; symlink trỏ ra ngoài và đường dẫn trong `.git/` bị chặn.
-- `write_file` và `run_command` luôn chờ người dùng phê duyệt. `run_command` chỉ chạy các chương trình trong danh sách cho phép (công cụ test, build, package; không shell, không `curl`, không `git push`...), luôn trong workspace. Bật `AGENT_SANDBOX=docker` để mỗi run chạy lệnh trong một container chỉ thấy workspace, không có mạng và không có secret; không có Docker thì lệnh chạy trên máy với danh sách lệnh. Xem [Giới hạn và sandbox cho `run_command`](docs/configuration.md#giới-hạn-và-sandbox-cho-run_command). Lệnh chạy không nhận các biến môi trường trông như secret (`AI_*`, `COMPANY_AI_*`, tên có `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`...).
-- Agent không đọc được file secret như `.env`, `.env.*` (trừ `.env.example`), `*.pem`, `*.key`, `id_rsa` hay thư mục `.ssh`, `.aws`. Các file này cũng bị bỏ khỏi kết quả liệt kê, tìm kiếm và git diff.
-- API key chỉ đọc từ biến môi trường, không ghi vào database, event log hay dashboard.
-
-Chi tiết: [`docs/security.md`](docs/security.md)
-
-## Tài liệu
-
-- [Kiến trúc và sơ đồ](docs/architecture.md)
-- [Mô hình agile agent team](docs/agent-team.md)
+- [Architecture](docs/architecture.md)
+- [The agile agent team](docs/agent-team.md)
 - [API](docs/api.md)
-- [Giải thích code và cách mở rộng](docs/code-guide.md)
-- [Cấu hình](docs/configuration.md)
-- [Bảo mật](docs/security.md)
+- [Code guide and extending](docs/code-guide.md)
+- [Configuration](docs/configuration.md) (every environment variable)
+- [Quality eval](docs/evals.md)
+- [MCP servers](docs/mcp.md)
+- [Security](docs/security.md)
 - [Roadmap](docs/roadmap.md)
+- [Changelog](CHANGELOG.md)
 
-## Giới hạn v0.1
+## Limits
 
-- Chỉ các nhóm song song khai báo sẵn chạy cùng lúc. Người dùng tự chọn workflow; hệ thống chưa tự chọn theo yêu cầu.
-- Chưa nối MCP và skill.
-- Mới có mock mode và một provider tương thích OpenAI; chưa có provider khác hay profile cấu hình riêng.
-- Dashboard nhận event bằng polling, API có SSE cho event. Text model đang stream chưa hiện trên dashboard, chỉ hiện số ký tự đã nhận.
-- Developer/Tester dùng tool cơ bản; chưa có công cụ sửa patch/diff chuyên dụng.
-- Resume chạy tiếp từ lần gọi model hoặc tool cuối đã ghi. Một `run_command` đã duyệt nhưng chưa ghi được kết quả lúc server chết sẽ được hỏi duyệt lại, vì có thể nó đã chạy rồi.
-- Mặc định run bị ngắt chờ người dùng bấm Resume; bật `AGENT_AUTO_RESUME=1` để tự chạy tiếp khi khởi động.
-- Context chuyển giữa các agent còn đơn giản, chưa có memory dài hạn hay RAG.
+- Only the parallel groups defined in the workflows run at the same time. You pick the workflow; it is not chosen from the request.
+- MCP support covers tools only (no resources or prompts) and no OAuth; skills are not supported yet.
+- The Anthropic provider and per-role models are tested with fake HTTP responses, not against real endpoints in CI; the bundled eval only has recordings of the mock provider.
+- The dashboard polls for events (the API also has SSE). Streamed model text is not shown, only the number of characters received.
+- Context between agents is simple: no long-term memory or retrieval.
 
 ## License
 
-Phát hành theo giấy phép [MIT](LICENSE).
+Released under the [MIT](LICENSE) license.

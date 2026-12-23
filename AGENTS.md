@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-v0.1 skeleton of a local "agile team" of 13 AI agents that work through a task in sequence, with a dashboard and human approval for side effects. Python 3.11+, standard library only: no dependencies, build step, or linter config. README and `docs/` are written in Vietnamese; code, comments and prompts are in English.
+v0.2 of a local "agile team" of 13 AI agents that work through a task (some steps in parallel), with a dashboard and human approval for side effects. Python 3.11+, standard library only: no runtime dependencies or linter config. `pyproject.toml` installs the `app/` folder as the package `agent_team` (with `docs/` and `evals/` as package data) and the `agent-team` command (`app/cli.py`); keep imports inside `app/` relative so both names work, and keep `__version__` in `app/__init__.py` equal to the pyproject version (a test checks). `README.md` is English, `README.vi.md` and `docs/` are Vietnamese; code, comments and prompts are in English.
 
 ## Commands
 

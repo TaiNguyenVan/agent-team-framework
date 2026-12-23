@@ -17,7 +17,14 @@ from .sandbox import DockerSandbox
 from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
 from .workflows import workflow_list
 
-DOCS_DIR = Path(__file__).resolve().parent.parent / "docs"
+def _docs_dir() -> Path:
+    """docs/ of this repository, or the copy installed with the package."""
+    here = Path(__file__).resolve().parent
+    installed = here / "docs"
+    return installed if installed.is_dir() else here.parent / "docs"
+
+
+DOCS_DIR = _docs_dir()
 LOCAL_HOSTNAMES = ("127.0.0.1", "localhost", "[::1]")
 MAX_BODY_BYTES = 1_000_000
 

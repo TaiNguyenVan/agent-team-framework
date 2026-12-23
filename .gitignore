@@ -4,3 +4,6 @@ data/
 .env
 *.db
 workspace-demo/AGENT_DEMO_OUTPUT.md
+build/
+dist/
+*.egg-info/

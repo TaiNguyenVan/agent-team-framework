@@ -1,8 +1,9 @@
 """Agile Agent Team Framework.
 
-Version 0.1 is intentionally small: a provider-agnostic agent runtime,
-an agile team workflow, approval-gated tools, a local HTTP API, and a
-minimal dashboard. It uses only the Python standard library.
+A provider-agnostic agent runtime, agile team workflows, approval-gated
+tools, a local HTTP API and a minimal dashboard, using only the Python
+standard library. In this repository the package is ``app``; installed
+with pip it is ``agent_team`` (see pyproject.toml).
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
