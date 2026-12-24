@@ -201,17 +201,26 @@ def make_handler(manager: WorkflowManager, settings: Settings):
             try:
                 body = self._read_json()
                 if path == "/api/runs":
+                    prior = body.get("prior")
+                    if prior is not None and not isinstance(prior, str):
+                        raise ValueError("prior must be text")
                     run = manager.create_run(
                         str(body.get("task", "")),
                         workflow=str(body.get("workflow") or "") or None,
                         target=str(body.get("target") or "") or None,
+                        prior=prior,
+                        continue_from=str(body.get("continue_from") or "") or None,
                     )
                     self._send_json(run, 201)
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/approve", path):
+                    answer = body.get("answer")
+                    if answer is not None and not isinstance(answer, str):
+                        raise ValueError("answer must be text")
                     approval = manager.decide_approval(
                         match.group(1),
                         str(body.get("approval_id", "")),
                         str(body.get("decision", "")),
+                        answer=answer,
                     )
                     self._send_json(
                         approval or {"error": "pending approval not found for this run"},

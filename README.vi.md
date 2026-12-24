@@ -187,6 +187,7 @@ Mọi cấu hình đến từ biến môi trường; file `.env` không được
 | `AGENT_DB` | `data/agent-team.db` | File SQLite |
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự từ chối |
 | `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng gọi tool tối đa cho một agent. Sau vòng cuối, model được gọi thêm một lần để viết handoff từ mọi kết quả tool; tool nó còn gọi trong lần này không được chạy (`TOOL_CALLS_SKIPPED`) và handoff có ghi chú là có thể chưa xong |
+| `AGENT_MAX_QUESTIONS` | `3` | Số câu agent được hỏi bạn bằng `ask_user` trong một run (`analysis`, `brainstorming`). `0` là không hỏi: agent tự ghi giả định |
 | `AGENT_MAX_FIX_ATTEMPTS` | `3` | Số lần một run được quay lại Developer để sửa khi bước test hoặc QA báo `VERDICT: FAIL` (QA báo `NO-GO` cũng tính). Hết số lần mà vẫn FAIL thì run dừng với trạng thái `failed`. `0` là không sửa: FAIL đầu tiên làm run dừng luôn |
 | `AGENT_REQUEST_TIMEOUT` | `180` | Số giây tối đa không nhận được dữ liệu nào từ AI. Khi streaming, tính từ lần cuối nhận dữ liệu chứ không phải tổng thời gian; khi không streaming, cả câu trả lời phải về trong thời gian này |
 | `AGENT_STREAM` | `1` | Yêu cầu endpoint stream câu trả lời. Endpoint không hỗ trợ thì tự gọi lại không streaming. `0` để tắt |
@@ -225,6 +226,8 @@ Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 Hai run có ghi file không chạy cùng lúc trên một workspace: run sau chờ (`queued`) tới khi run trước xong. `AGENT_PARALLEL=0` tắt chạy song song.
 
 Workflow `code-review`, `analysis` và `brainstorming` chỉ đọc: các bước không được cấp tool ghi file hay chạy lệnh, và nếu model vẫn gọi thì lời gọi bị từ chối mà không hỏi bạn. Kết quả là một báo cáo Markdown, hiện trên dashboard và tải được qua `GET /api/runs/{id}/report`.
+
+Trong `analysis` và `brainstorming`, agent có thể hỏi lại bạn khi một điểm chưa rõ làm đổi kết quả: run dừng, câu hỏi hiện trên dashboard, bạn trả lời hoặc bỏ qua (agent tự ghi giả định). Nếu bạn đã có phân tích hay kế hoạch, dán vào ô "Phân tích hoặc kế hoạch có sẵn", hoặc bấm "Chạy tiếp từ kết quả này" ở một run cũ: các bước kiểm chứng từng nhận định (CONFIRMED, REFUTED, UNVERIFIED kèm file:line) rồi phân tích tiếp.
 
 Workflow `code-review` cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
 

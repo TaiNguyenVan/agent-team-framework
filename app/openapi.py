@@ -57,6 +57,17 @@ OPENAPI = {
                                         "description": "Git ref or range to review, e.g. main...dev. "
                                         "Required by code-review.",
                                     },
+                                    "prior": {
+                                        "type": "string",
+                                        "description": "Earlier analysis or plan to start from (at most "
+                                        "50,000 characters). Every agent sees it; analysis and "
+                                        "brainstorming check each claim first.",
+                                    },
+                                    "continue_from": {
+                                        "type": "string",
+                                        "description": "Id of a run with a result to continue: its "
+                                        "result becomes the prior work (with prior added after it).",
+                                    },
                                 },
                             },
                             "example": {
@@ -120,7 +131,8 @@ OPENAPI = {
         },
         "/api/runs/{run_id}/approve": {
             "post": {
-                "summary": "Approve or reject a pending tool action",
+                "summary": "Approve or reject a pending tool action, or answer or skip an "
+                "agent's ask_user question",
                 "parameters": [
                     {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],
@@ -134,12 +146,20 @@ OPENAPI = {
                                 "properties": {
                                     "approval_id": {"type": "string"},
                                     "decision": {"type": "string", "enum": ["approved", "rejected"]},
+                                    "answer": {
+                                        "type": "string",
+                                        "description": "The answer to an ask_user question, required "
+                                        "with approved; rejected skips the question.",
+                                    },
                                 },
                             }
                         }
                     },
                 },
-                "responses": {"200": {"description": "Approval decided"}},
+                "responses": {
+                    "200": {"description": "Approval decided"},
+                    "400": {"description": "Bad decision, or a missing or misplaced answer"},
+                },
             }
         },
         "/api/runs/{run_id}/resume": {

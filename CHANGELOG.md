@@ -8,6 +8,8 @@
 - `brainstorming` workflow: read-only planning help with feature ideas, technology and architecture options, side effects, risks and a phased plan.
 - Read-only workflows refuse every tool that needs approval in `ToolExecutor` too, before asking.
 - The run's result as a Markdown report: on the dashboard and at `GET /api/runs/{id}/report`.
+- `ask_user`: in `analysis` and `brainstorming` an agent can ask you a question when something unclear would change its result; the run waits until you answer or skip it on the dashboard (`AGENT_MAX_QUESTIONS`, default 3 per run). Answers survive a restart and are reused on resume.
+- Start a run from earlier work: `prior` (an analysis or plan you paste) or `continue_from` (a finished run's result). The analysis and brainstorming steps check each claim (CONFIRMED, REFUTED, UNVERIFIED) before building on it.
 
 ### Fixed
 

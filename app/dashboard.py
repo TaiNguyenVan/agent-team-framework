@@ -61,6 +61,10 @@ DASHBOARD_HTML = r'''<!doctype html>
       <input id="target" placeholder="main...dev" value="main...dev" />
     </div>
     <textarea id="task" placeholder="Nhập yêu cầu công việc...">Tạo một tính năng nhỏ và kiểm chứng bằng test.</textarea>
+    <details id="priorBox"><summary>Phân tích hoặc kế hoạch có sẵn (không bắt buộc)</summary>
+      <textarea id="prior" placeholder="Dán phân tích, kế hoạch hoặc ghi chú bạn đã có. Agent kiểm chứng từng nhận định rồi làm tiếp."></textarea>
+    </details>
+    <div id="continueBox" class="muted"></div>
     <p><button class="primary" onclick="createRun()">Run agent team</button>
     <button onclick="cancelRun()">Cancel</button></p>
     <h2>Runs gần đây</h2>
@@ -86,6 +90,7 @@ let currentRunId = null;
 let shownApprovals = null;
 let shownFixLoop = null;
 let shownReport = null;
+let continueFrom = null;
 let timer = null;
 const FINAL = ['completed','failed','cancelled','interrupted'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -231,12 +236,25 @@ async function createRun(){
   const w = selectedWorkflow();
   const body = {task, workflow: w ? w.id : undefined};
   if (w && w.requires_target) body.target = document.getElementById('target').value;
+  const prior = document.getElementById('prior').value.trim();
+  if (prior) body.prior = prior;
+  if (continueFrom) body.continue_from = continueFrom;
   let run;
   try { run = await api('/api/runs', {method:'POST', body:JSON.stringify(body)}); }
   catch (err) { document.getElementById('runInfo').innerHTML = `<span style="color:var(--red)">${esc(err.message)}</span>`; return; }
   currentRunId = run.id;
+  document.getElementById('prior').value = '';
+  setContinue(null);
   await poll();
   await loadRuns();
+}
+// Start the next run from a finished run's result (continue_from).
+function setContinue(runId, workflowId){
+  continueFrom = runId;
+  if (runId && workflowId) { document.getElementById('workflow').value = workflowId; onWorkflowChange(); }
+  document.getElementById('continueBox').innerHTML = runId
+    ? `Run mới sẽ chạy tiếp từ kết quả của run <b>${esc(runId)}</b>. Nhập yêu cầu tiếp theo rồi bấm Run. <button onclick="setContinue(null)">Bỏ</button>`
+    : '';
 }
 let restoreWorkspace = false;
 async function resumeRun(){
@@ -257,13 +275,29 @@ async function decide(approvalId, decision){
   await api(`/api/runs/${currentRunId}/approve`, {method:'POST', body:JSON.stringify({approval_id:approvalId, decision})});
   await poll();
 }
+async function answerQuestion(approvalId){
+  const box = document.getElementById(`answer-${approvalId}`);
+  const answer = box ? box.value.trim() : '';
+  if (!answer) { box && box.focus(); return; }
+  try { await api(`/api/runs/${currentRunId}/approve`, {method:'POST', body:JSON.stringify({approval_id:approvalId, decision:'approved', answer})}); }
+  catch (err) { alert(err.message); return; }
+  await poll();
+}
+function questionHtml(a){
+  const p = a.payload || {};
+  const opts = (p.options||[]).map(o => `<button type="button" onclick="document.getElementById('answer-${a.id}').value=this.dataset.v" data-v="${esc(o)}">${esc(o)}</button>`).join(' ');
+  return `<div class="approval"><span class="orange">${esc(a.agent_id)} hỏi bạn</span>\n<b>${esc(p.question)}</b>${opts?`\n${opts}`:''}
+    <textarea id="answer-${a.id}" placeholder="Câu trả lời của bạn"></textarea>
+    <p><button class="primary" onclick="answerQuestion('${a.id}')">Trả lời</button>
+    <button onclick="decide('${a.id}','rejected')">Bỏ qua</button> <span class="muted">Bỏ qua thì agent tự ghi giả định rồi làm tiếp.</span></p></div>`;
+}
 async function poll(){
   if (!currentRunId) return;
   const run = await api(`/api/runs/${currentRunId}`);
   const usage = run.token_usage || {agents:{}, total:null};
   modelsCache = run.models || {};
   const times = run.timing || {agents:{}, total:null, slowest:[]};
-  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}` + tokensHtml(usage.total, true) + byModelHtml(usage.by_model) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}${run.parent_run_id?`<br><span class="muted">Chạy tiếp từ run ${esc(run.parent_run_id)}</span>`:run.prior?`<br><span class="muted">Có phân tích/kế hoạch có sẵn</span>`:''}` + tokensHtml(usage.total, true) + byModelHtml(usage.by_model) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
   // Redrawn only when it changes, so an opened failure report stays open.
   const fix = run.fix_loop;
   const fixKey = currentRunId + ':' + (fix ? `${(fix.attempts||[]).length}:${fix.failed}` : '');
@@ -274,7 +308,7 @@ async function poll(){
   if (reportKey !== shownReport) {
     shownReport = reportKey;
     document.getElementById('report').innerHTML = run.result
-      ? `<h2>Kết quả</h2><p><a href="/api/runs/${encodeURIComponent(run.id)}/report" download="${esc(run.workflow)}-${esc(run.id)}.md">Tải báo cáo (.md)</a></p><div class="report">${esc(run.result)}</div>`
+      ? `<h2>Kết quả</h2><p><a href="/api/runs/${encodeURIComponent(run.id)}/report" download="${esc(run.workflow)}-${esc(run.id)}.md">Tải báo cáo (.md)</a> · <button onclick="setContinue('${esc(run.id)}','${esc(run.workflow)}')">Chạy tiếp từ kết quả này</button></p><div class="report">${esc(run.result)}</div>`
       : '';
   }
   const activity = run.activity || {};
@@ -299,7 +333,7 @@ async function poll(){
   const approvalKey = currentRunId + ':' + pending.map(a=>a.id).join(',');
   if (approvalKey !== shownApprovals) {
   shownApprovals = approvalKey;
-  document.getElementById('approvals').innerHTML = pending.map(a=>`
+  document.getElementById('approvals').innerHTML = pending.map(a=> a.action === 'ask_user' ? questionHtml(a) : `
     <div class="approval"><span class="orange">approval required</span>\n${a.payload&&a.payload.resume_note?`<span style="color:var(--red)">${esc(a.payload.resume_note)}</span>\n`:''}${approvalBody(a)}
     <p><button class="primary" onclick="decide('${a.id}','approved')">Approve</button>
     <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');

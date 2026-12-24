@@ -10,6 +10,9 @@ GIT_TOOLS: tuple[str, ...] = ("git_diff", "git_log", "git_show")
 REVIEW_TOOLS: tuple[str, ...] = READ_TOOLS + GIT_TOOLS
 # History helps a plan; git_diff needs a target, which brainstorming has none of.
 BRAINSTORM_TOOLS: tuple[str, ...] = READ_TOOLS + ("git_log", "git_show")
+# The steps that explore may ask the user; the report steps only write.
+ANALYSIS_ASK_TOOLS: tuple[str, ...] = REVIEW_TOOLS + ("ask_user",)
+BRAINSTORM_ASK_TOOLS: tuple[str, ...] = BRAINSTORM_TOOLS + ("ask_user",)
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,9 @@ class WorkflowStep:
     # (AGENT_PARALLEL). Each sees the outputs from before the group, not
     # each other's.
     group: str | None = None
+    # Added to the instructions when the run starts from a prior analysis or
+    # plan (create_run's prior or continue_from).
+    prior_instructions: str = ""
 
 
 @dataclass(frozen=True)
@@ -257,6 +263,14 @@ NO_CHANGES = (
     "This workflow is read-only: you cannot and must not change files or run commands. "
     "Describe changes in words or short sketches; never claim anything was changed or tested."
 )
+ASK_WHEN_UNCLEAR = (
+    "If something unclear would change your result and neither the task, the prior work nor "
+    "the workspace settles it, call ask_user with one short question (offer options when they "
+    "help); otherwise state your assumption. Ask at most once in this step."
+)
+CHECK_CLAIMS = (
+    "Mark each claim CONFIRMED, REFUTED or UNVERIFIED, with file:line evidence for each."
+)
 
 # Read the code around a problem, collect evidence, then explain it. The
 # report gives root-cause hypotheses and fix ideas; nobody applies a fix.
@@ -275,8 +289,13 @@ ANALYSIS = WorkflowDefinition(
             "Scope the problem",
             "Restate the reported symptom and what the expected behavior is. Find the code, config, "
             "tests and docs involved: entry points, data flow and the functions on the failing path. "
-            "Cite files and lines. Do not guess causes yet. " + NO_CHANGES,
-            REVIEW_TOOLS,
+            "Cite files and lines. Do not guess causes yet. " + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            ANALYSIS_ASK_TOOLS,
+            prior_instructions=(
+                "The run starts from a prior analysis. First list each of its claims about the "
+                "symptom, the code and the cause, and check it against the workspace. "
+                + CHECK_CLAIMS + " Then scope what it leaves open."
+            ),
         ),
         WorkflowStep(
             "researcher",
@@ -284,16 +303,23 @@ ANALYSIS = WorkflowDefinition(
             "Gather facts that bear on the problem: recent history of the involved files (git_log, "
             "git_show), tests that cover or miss the path, related features that share the code, "
             "and documented assumptions. Separate verified facts (with file:line) from guesses. "
-            + NO_CHANGES,
-            REVIEW_TOOLS,
+            + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            ANALYSIS_ASK_TOOLS,
+            prior_instructions=(
+                "Look first for evidence on the prior analysis claims still marked UNVERIFIED."
+            ),
         ),
         WorkflowStep(
             "investigator",
             "Root-cause hypotheses",
             "List the plausible root causes, most likely first. For each: the mechanism, evidence "
             "for and against it (file:line), a confidence (high, medium, low), and the check that "
-            "would confirm or rule it out. " + NO_CHANGES,
-            REVIEW_TOOLS,
+            "would confirm or rule it out. " + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            ANALYSIS_ASK_TOOLS,
+            prior_instructions=(
+                "Keep the prior analysis causes that were confirmed, drop the refuted ones and say "
+                "why, and add causes it missed."
+            ),
         ),
         WorkflowStep(
             "architect",
@@ -301,8 +327,9 @@ ANALYSIS = WorkflowDefinition(
             "For each likely root cause, propose one to three ways to fix it, from the smallest "
             "change to the most thorough. For each idea: what would change (files, functions), "
             "side effects on callers and related features, risks, and the test that would prove "
-            "it. Recommend one. " + NO_CHANGES,
-            REVIEW_TOOLS,
+            "it. Recommend one. " + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            ANALYSIS_ASK_TOOLS,
+            prior_instructions="Say which fix ideas in the prior analysis still hold and which do not.",
         ),
         WorkflowStep(
             "tech-lead",
@@ -311,8 +338,14 @@ ANALYSIS = WorkflowDefinition(
             "evidence and duplicates. Use these headings: Summary (two or three sentences), "
             "Symptom, Evidence, Root-cause hypotheses (ranked, with confidence and how to confirm), "
             "Fix ideas (per cause, with side effects and the recommended one), Suggested next "
-            "steps, Open questions. No GO/NO-GO verdict. " + NO_CHANGES,
+            "steps, Open questions. No GO/NO-GO verdict. Include the user's answers to questions "
+            "asked during the run where they shaped a conclusion. " + NO_CHANGES,
             REVIEW_TOOLS,
+            prior_instructions=(
+                "Add a heading Prior analysis check right after Summary: each claim of the prior "
+                "analysis with CONFIRMED, REFUTED or UNVERIFIED and its evidence, then what this "
+                "run adds."
+            ),
         ),
     ),
 )
@@ -334,8 +367,13 @@ BRAINSTORMING = WorkflowDefinition(
             "Frame the idea",
             "Restate the goal, who it is for and the value. Offer three to five feature ideas or "
             "variants, from a small first version to bolder ones, with scope, non-goals and how "
-            "success would be measured. List open questions for the user. " + NO_CHANGES,
-            BRAINSTORM_TOOLS,
+            "success would be measured. List open questions for the user. "
+            + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            BRAINSTORM_ASK_TOOLS,
+            prior_instructions=(
+                "The run starts from a prior plan. Say what in it you keep, what you change and "
+                "why, and what it leaves open, then build on it."
+            ),
         ),
         # Three independent looks at the idea, at the same time.
         WorkflowStep(
@@ -344,35 +382,41 @@ BRAINSTORMING = WorkflowDefinition(
             "Propose technologies, libraries, patterns or services that fit the idea and this "
             "codebase, with pros, cons and maturity. Say what the workspace already uses that could "
             "be reused. Mark anything you could not verify in the workspace as unverified. "
-            + NO_CHANGES,
-            BRAINSTORM_TOOLS,
+            + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            BRAINSTORM_ASK_TOOLS,
             group="explore",
+            prior_instructions="Check the technology choices in the prior plan against the workspace.",
         ),
         WorkflowStep(
             "analyzer",
             "Impact on existing code",
             "Find the modules, APIs, data and tests the idea would touch, and the side effects on "
             "existing features and users, with file:line. Note migrations and compatibility "
-            "concerns. " + NO_CHANGES,
-            BRAINSTORM_TOOLS,
+            "concerns. " + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            BRAINSTORM_ASK_TOOLS,
             group="explore",
+            prior_instructions=(
+                "Check the prior plan's claims about the existing code. " + CHECK_CLAIMS
+            ),
         ),
         WorkflowStep(
             "investigator",
             "Risks and side effects",
             "List what could go wrong: security, privacy, performance, cost, reliability, "
             "operations, edge cases and unknowns. For each, how likely and how bad, and a way to "
-            "reduce or test it early. " + NO_CHANGES,
-            BRAINSTORM_TOOLS,
+            "reduce or test it early. " + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            BRAINSTORM_ASK_TOOLS,
             group="explore",
+            prior_instructions="Name the risks the prior plan missed or underrated.",
         ),
         WorkflowStep(
             "architect",
             "Architecture options",
             "Sketch two or three architectures for the idea (components, boundaries, data flow), "
             "compare their trade-offs against the risks and impact found earlier, and recommend "
-            "one. " + NO_CHANGES,
-            BRAINSTORM_TOOLS,
+            "one. " + ASK_WHEN_UNCLEAR + " " + NO_CHANGES,
+            BRAINSTORM_ASK_TOOLS,
+            prior_instructions="Compare your options with the architecture in the prior plan, if it has one.",
         ),
         WorkflowStep(
             "tech-lead",
@@ -381,8 +425,13 @@ BRAINSTORMING = WorkflowDefinition(
             "these headings: Summary (two or three sentences), Feature ideas, Technology options, "
             "Architecture (options and the recommended one), Side effects and risks, Plan "
             "(phases with a small first increment, and how each is tested), Open questions and "
-            "decisions for the user. " + NO_CHANGES,
+            "decisions for the user. Include the user's answers to questions asked during the run "
+            "where they shaped the plan. " + NO_CHANGES,
             BRAINSTORM_TOOLS,
+            prior_instructions=(
+                "Add a heading Changes from the prior plan right after Summary: what was kept, "
+                "changed or dropped, and why."
+            ),
         ),
     ),
 )

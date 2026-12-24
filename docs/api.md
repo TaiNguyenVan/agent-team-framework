@@ -132,6 +132,17 @@ Trường tùy chọn:
 
 - `workflow`: `feature` (mặc định), `bugfix`, `code-review`, `analysis` hoặc `brainstorming`.
 - `target`: git ref hoặc range, vd. `main...dev`, `HEAD~1..HEAD`. Bắt buộc với `code-review`; workspace phải là thư mục gốc của git repository.
+- `prior`: phân tích, kế hoạch hoặc ghi chú bạn đã có (tối đa 50.000 ký tự). Mọi agent đều thấy nó trong mục `# Prior analysis or plan`; trong `analysis` và `brainstorming`, các bước được dặn kiểm chứng từng nhận định (CONFIRMED, REFUTED, UNVERIFIED kèm file:line) rồi mới làm tiếp, và báo cáo có thêm mục Prior analysis check / Changes from the prior plan.
+- `continue_from`: id của một run đã có `result`. Kết quả đó thành phần việc có sẵn của run mới (đặt trước `prior` nếu có cả hai); run mới có `parent_run_id`.
+
+```json
+{
+  "task": "Phân tích tiếp phần cache",
+  "workflow": "analysis",
+  "continue_from": "abc123",
+  "prior": "Mình nghi cache không bao giờ bị xóa."
+}
+```
 
 ```json
 {
@@ -143,7 +154,7 @@ Trường tùy chọn:
 
 Response `201`: run detail, gồm `id`, `status`, `workflow`, `target`, `events`, `approvals`, `agent_status`, `agents`. Agent không thuộc workflow có trạng thái `skipped`.
 
-Lỗi `400` nếu `task` rỗng, `workflow` không tồn tại, hoặc workflow cần `target` mà `target` thiếu/không hợp lệ/workspace không phải git repository.
+Lỗi `400` nếu `task` rỗng, `workflow` không tồn tại, workflow cần `target` mà `target` thiếu/không hợp lệ/workspace không phải git repository, `prior` không phải chuỗi hoặc quá dài, hoặc `continue_from` không tồn tại hay chưa có `result`.
 
 PowerShell:
 
@@ -437,6 +448,24 @@ Request:
 - `rejected`
 
 Response: approval đã quyết định. Trả `404` nếu approval không tồn tại, không thuộc run này, hoặc đã được quyết định trước đó; khi đó không có gì thay đổi.
+
+### Câu hỏi của agent (`ask_user`)
+
+Trong `analysis` và `brainstorming`, các bước khám phá (mọi bước trừ bước viết báo cáo) có tool `ask_user`. Agent dùng nó khi một điểm chưa rõ làm đổi kết quả mà task, phần việc có sẵn và workspace không trả lời được. Câu hỏi là một approval có `action` `ask_user` và `payload` `{"question": "...", "options": ["..."]}`; run ở trạng thái `waiting_approval` tới khi bạn trả lời.
+
+- Trả lời: `decision` `approved` kèm `answer` (chuỗi không rỗng, tối đa 10.000 ký tự). Agent nhận `The user answered: <answer>`.
+- Bỏ qua: `decision` `rejected`. Agent được bảo ghi một giả định rồi làm tiếp.
+- `answer` với approval không phải `ask_user`, hoặc `approved` không có `answer`, trả `400`.
+
+```json
+{
+  "approval_id": "approval-id",
+  "decision": "approved",
+  "answer": "Python 3.12"
+}
+```
+
+Câu trả lời được lưu trong approval (`answer`) và trong data của event `APPROVAL_DECIDED`, nên Resume dùng lại mà không hỏi lại. Tối đa `AGENT_MAX_QUESTIONS` câu (mặc định 3) mỗi run; quá số đó tool trả lỗi và agent tự ghi giả định. Câu hỏi cũng hết hạn theo `AGENT_APPROVAL_TIMEOUT` như approval.
 
 ## POST /api/runs/{run_id}/cancel
 

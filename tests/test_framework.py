@@ -293,6 +293,8 @@ class StoreTests(unittest.TestCase):
             conn.close()
             store = Store(db)
             self.assertEqual(store.get_run("old")["workflow"], "feature")
+            self.assertIsNone(store.get_run("old")["prior"])
+            self.assertIsNone(store.get_run("old")["parent_run_id"])
             run = store.create_run("review", "code-review", "main...dev")
             self.assertEqual(run["workflow"], "code-review")
             self.assertEqual(run["target"], "main...dev")
@@ -4303,3 +4305,256 @@ class AnalysisBrainstormingTests(CrashTestCase):
         from app.openapi import OPENAPI
         self.assertIn("/report", DASHBOARD_HTML)
         self.assertIn("/api/runs/{run_id}/report", OPENAPI["paths"])
+
+
+class QuestionTeam:
+    """Mock team whose analyzer asks the user one question, then answers
+    with what the tool returned. ``crash_on_turn`` crashes that analyzer
+    turn once; every agent's user prompt is kept in ``prompts``."""
+
+    def __init__(self, crash_on_turn=None, tool="ask_user"):
+        from app.provider import MockProvider
+        self.mock = MockProvider()
+        self.crash_on_turn = crash_on_turn
+        self.tool = tool
+        self.tool_results = []
+        self.prompts = {}
+
+    def chat(self, messages, tools=None, on_activity=None):
+        from app.provider import ChatResult
+        agent = agent_of(messages)
+        self.prompts[agent] = next(m["content"] for m in messages if m.get("role") == "user")
+        if agent != "analyzer":
+            return self.mock.chat(messages, tools, on_activity)
+        turn = sum(1 for m in messages if m.get("role") == "assistant")
+        if turn == self.crash_on_turn:
+            self.crash_on_turn = None
+            raise SimulatedCrash()
+        if turn == 0:
+            return ChatResult(content="", tool_calls=[tool_call(
+                "q1", self.tool, {"question": "Which Python version?", "options": ["3.11", "3.12"]})])
+        result = next(m["content"] for m in messages if m.get("role") == "tool")
+        self.tool_results.append(result)
+        return ChatResult(content=f"## analyzer scope\n\n{result}")
+
+
+def wait_for_pending(manager, run_id, timeout=15):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pending = [a for a in manager.get_run_detail(run_id)["approvals"] if a["status"] == "pending"]
+        if pending:
+            return pending[0]
+        time.sleep(0.02)
+    raise AssertionError("no pending approval")
+
+
+class AskUserTests(CrashTestCase):
+    """ask_user: an agent of analysis or brainstorming asks, the run waits."""
+
+    def _manager(self, root, provider, **extra):
+        manager = WorkflowManager(self._settings(root, snapshots=False, **extra))
+        manager.provider = provider
+        return manager
+
+    def test_only_exploring_steps_may_ask(self):
+        for workflow_id in ("analysis", "brainstorming"):
+            steps = WORKFLOWS[workflow_id].steps
+            for step in steps[:-1]:
+                self.assertIn("ask_user", step.tools, step.agent_id)
+            self.assertNotIn("ask_user", steps[-1].tools)
+        for workflow_id in ("feature", "bugfix", "code-review"):
+            for step in WORKFLOWS[workflow_id].steps:
+                tools = effective_tools(WORKFLOWS[workflow_id], step, AGENT_BY_ID[step.agent_id])
+                self.assertNotIn("ask_user", tools, workflow_id)
+
+    def test_answer_reaches_the_agent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = QuestionTeam()
+            manager = self._manager(Path(tmp), team)
+            run = manager.create_run("Why does it crash?", workflow="analysis")
+            question = wait_for_pending(manager, run["id"])
+            self.assertEqual(question["action"], "ask_user")
+            self.assertEqual(question["payload"], {"question": "Which Python version?", "options": ["3.11", "3.12"]})
+            detail = manager.get_run_detail(run["id"])
+            self.assertEqual(detail["status"], "waiting_approval")
+            asked = [e for e in detail["events"] if e["type"] == "APPROVAL_REQUESTED"]
+            self.assertIn("asks the user: Which Python version?", asked[0]["message"])
+            with self.assertRaises(ValueError):
+                manager.decide_approval(run["id"], question["id"], "approved", answer="  ")
+            self.assertIsNotNone(manager.decide_approval(run["id"], question["id"], "approved", answer="3.12"))
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(team.tool_results, ["The user answered: 3.12"])
+            self.assertEqual(detail["approvals"][0]["answer"], "3.12")
+            decided = [e for e in detail["events"] if e["type"] == "APPROVAL_DECIDED"]
+            self.assertEqual(decided[0]["data"]["answer"], "3.12")
+
+    def test_skipped_question_asks_for_an_assumption(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = QuestionTeam()
+            manager = self._manager(Path(tmp), team)
+            run = manager.create_run("Plan a feature", workflow="analysis")
+            question = wait_for_pending(manager, run["id"])
+            manager.decide_approval(run["id"], question["id"], "rejected", answer="ignored")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertIn("did not answer", team.tool_results[0])
+            self.assertIsNone(detail["approvals"][0]["answer"])
+
+    def test_question_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = QuestionTeam()
+            manager = self._manager(Path(tmp), team, max_questions=0)
+            run = manager.create_run("Why?", workflow="analysis")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["approvals"], [])
+            self.assertIn("No more questions", team.tool_results[0])
+
+    def test_answer_is_refused_for_other_approvals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp), snapshots=False))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            approval = wait_for_pending(manager, run["id"])
+            self.assertEqual(approval["action"], "write_file")
+            with self.assertRaises(ValueError):
+                manager.decide_approval(run["id"], approval["id"], "approved", answer="yes")
+            self.assertEqual(wait_for_run(manager, run["id"])["status"], "completed")
+
+    def test_resume_reuses_the_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = self._settings(root, snapshots=False)
+            manager = self._manager(root, QuestionTeam(crash_on_turn=1))
+            run_id = manager.create_run("Why?", workflow="analysis")["id"]
+            question = wait_for_pending(manager, run_id)
+            manager.decide_approval(run_id, question["id"], "approved", answer="3.11")
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                with manager._lock:
+                    if run_id not in manager._active:
+                        break
+                time.sleep(0.02)
+            team = QuestionTeam()
+            restarted = self._restart(settings, team)
+            restarted.resume_run(run_id)
+            detail = wait_for_run(restarted, run_id, approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(len(detail["approvals"]), 1)
+            self.assertEqual(team.tool_results, ["The user answered: 3.11"])
+            self.assertIn("TOOL_CALL_REPLAYED", [e["type"] for e in detail["events"]])
+
+    def test_executor_checks_questions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            with self.assertRaises(ToolError):
+                ToolExecutor(workspace, lambda *a: True).execute("po", "ask_user", {"question": "x?"})
+            asked = []
+            executor = ToolExecutor(
+                workspace, lambda *a: True, read_only=True,
+                question_callback=lambda agent, payload: asked.append((agent, payload)) or "yes",
+            )
+            for bad in ({"question": ""}, {"question": "x" * 1001}, {"question": "x?", "options": "a"}):
+                with self.assertRaises(ToolError, msg=str(bad)[:40]):
+                    executor.execute("po", "ask_user", bad)
+            options = [f"o{i}" for i in range(9)] + ["  "]
+            self.assertEqual(executor.execute("po", "ask_user", {"question": " x? ", "options": options}), "The user answered: yes")
+            self.assertEqual(asked, [("po", {"question": "x?", "options": [f"o{i}" for i in range(6)]})])
+
+
+class PriorWorkTests(CrashTestCase):
+    """A run that starts from earlier analysis: prior text or continue_from."""
+
+    def test_prior_reaches_every_agent_and_the_check_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            team = QuestionTeam(tool="list_files")
+            manager = WorkflowManager(self._settings(Path(tmp), snapshots=False))
+            manager.provider = team
+            run = manager.create_run("Check my analysis", workflow="analysis",
+                                     prior="  The cache is never cleared.  ")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["prior"], "The cache is never cleared.")
+            self.assertIsNone(detail["parent_run_id"])
+            for step in WORKFLOWS["analysis"].steps:
+                prompt = team.prompts[step.agent_id]
+                self.assertIn("# Prior analysis or plan", prompt)
+                self.assertIn("The cache is never cleared.", prompt)
+                self.assertIn(step.prior_instructions, prompt)
+            self.assertIn("CONFIRMED, REFUTED or UNVERIFIED", team.prompts["analyzer"])
+            self.assertIn("Prior analysis check", team.prompts["tech-lead"])
+
+            team = QuestionTeam(tool="list_files")
+            manager.provider = team
+            plain = manager.create_run("Why?", workflow="analysis")
+            wait_for_run(manager, plain["id"], approve=False)
+            self.assertNotIn("# Prior analysis", team.prompts["analyzer"])
+            self.assertNotIn("CONFIRMED", team.prompts["analyzer"])
+
+    def test_continue_from_a_finished_run(self):
+        from app.reports import run_report
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp), snapshots=False))
+            first = manager.create_run("Plan a CSV export", workflow="brainstorming")
+            first_result = wait_for_run(manager, first["id"], approve=False)["result"]
+            second = manager.create_run(
+                "Go deeper on the risks", workflow="analysis",
+                continue_from=first["id"], prior="Users are on Windows.",
+            )
+            detail = wait_for_run(manager, second["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["parent_run_id"], first["id"])
+            self.assertTrue(detail["prior"].startswith(f"## Result of run {first['id']} (brainstorming)"))
+            self.assertIn(first_result.strip(), detail["prior"])
+            self.assertTrue(detail["prior"].endswith("## From the user\n\nUsers are on Windows."))
+            self.assertIn(f"Continues run `{first['id']}`", run_report(manager.store.get_run(second["id"])))
+
+            with self.assertRaises(ValueError):
+                manager.create_run("x", workflow="analysis", continue_from="nope")
+            unfinished = manager.store.create_run("x", "analysis")
+            with self.assertRaises(ValueError):
+                manager.create_run("x", workflow="analysis", continue_from=unfinished["id"])
+            with self.assertRaises(ValueError):
+                manager.create_run("x", workflow="analysis", prior="x" * 50_001)
+
+    def test_api_accepts_prior_and_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            settings = self._settings(root, snapshots=False, port=port)
+            manager = WorkflowManager(settings)
+            manager.provider = QuestionTeam()
+            server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(manager, settings))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+            def post(path, body):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("POST", path, json.dumps(body), {
+                    "Host": f"127.0.0.1:{port}", "Content-Type": "application/json"})
+                response = conn.getresponse()
+                data = json.loads(response.read() or b"{}")
+                conn.close()
+                return response.status, data
+
+            try:
+                self.assertEqual(post("/api/runs", {"task": "t", "prior": 5})[0], 400)
+                self.assertEqual(post("/api/runs", {"task": "t", "continue_from": "nope"})[0], 400)
+                status, run = post("/api/runs", {"task": "Why?", "workflow": "analysis", "prior": "old notes"})
+                self.assertEqual(status, 201, run)
+                self.assertEqual(run["prior"], "old notes")
+                question = wait_for_pending(manager, run["id"])
+                path = f"/api/runs/{run['id']}/approve"
+                self.assertEqual(post(path, {"approval_id": question["id"], "decision": "approved", "answer": 3})[0], 400)
+                self.assertEqual(post(path, {"approval_id": question["id"], "decision": "approved"})[0], 400)
+                status, decided = post(path, {"approval_id": question["id"], "decision": "approved", "answer": "3.12"})
+                self.assertEqual(status, 200, decided)
+                self.assertEqual(decided["answer"], "3.12")
+                self.assertEqual(wait_for_run(manager, run["id"], approve=False)["status"], "completed")
+            finally:
+                server.shutdown()
+                server.server_close()
+        from app.dashboard import DASHBOARD_HTML
+        for text in ("questionHtml", "continue_from", "id=\"prior\""):
+            self.assertIn(text, DASHBOARD_HTML)
