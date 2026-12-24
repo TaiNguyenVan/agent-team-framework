@@ -533,6 +533,26 @@ Content-Type: application/json
 
 Response `200`: run detail. `400` nếu `restore_workspace` không phải boolean. `404` nếu không có run. `409` nếu run đang chạy, đã `completed`, workflow của nó không còn, mọi bước đã xong, đã dừng vì vẫn FAIL sau mọi lần sửa, hoặc không khôi phục được workspace.
 
+## POST /api/runs/{run_id}/delete
+
+Xóa hẳn một run đã dừng (`completed`, `failed`, `cancelled`, `interrupted`) khỏi database, ví dụ để dọn danh sách "Runs gần đây".
+
+```json
+{}
+```
+
+- Xóa run cùng events, approvals, checkpoints, nhật ký bước và các dòng snapshot của nó trong một transaction, rồi xóa ref `refs/agent-team/runs/<run_id>` trong workspace nếu có. Commit snapshot còn lại cho tới khi git dọn rác (`git gc`).
+- File trong workspace không bị đổi. Run chạy tiếp từ run này vẫn giữ bản sao kết quả (`prior`) và `parent_run_id` của nó.
+- Không hoàn tác được.
+
+Response `200`:
+
+```json
+{"id": "a1b2c3", "deleted": true, "snapshot_ref_deleted": true}
+```
+
+`404` nếu không có run. `409` nếu run còn đang chạy trong server này (Cancel trước rồi xóa).
+
 ## GET /openapi.json
 
 Trả OpenAPI 3.1 description của API.
@@ -604,5 +624,5 @@ Mã trạng thái:
 - `400`: request không hợp lệ hoặc body quá 1 MB
 - `403`: request không đến từ local hoặc từ dashboard (Host/Origin sai, `POST` không phải JSON)
 - `404`: không tìm thấy run/approval/document/route
-- `409`: run không Resume được ở trạng thái hiện tại
+- `409`: run không Resume hoặc không xóa được ở trạng thái hiện tại
 - `500`: lỗi nội bộ

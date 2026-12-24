@@ -88,6 +88,10 @@ class RunNotResumable(ValueError):
     """The run cannot be resumed now (it is running, completed, or changed)."""
 
 
+class RunNotDeletable(ValueError):
+    """The run cannot be deleted now (it is still in progress)."""
+
+
 class VerificationFailed(RuntimeError):
     """A test or QA step still reports FAIL and no fix attempts are left."""
 
@@ -845,6 +849,32 @@ class WorkflowManager:
                 flag.set()
         self.store.add_event(run_id, "RUN_CANCEL_REQUESTED", "Cancellation requested")
         return self.get_run_detail(run_id)
+
+    def delete_run(self, run_id: str) -> dict | None:
+        """Delete a finished run: its row, events, approvals, checkpoints,
+        journal, snapshot rows and its snapshot ref in the workspace.
+
+        A run whose thread is working in this process is refused; cancel it
+        first. Returns None when there is no such run.
+        """
+        with self._lock:
+            # Held while deleting so a resume cannot start the run meanwhile.
+            if run_id in self._active:
+                raise RunNotDeletable("run is still in progress; cancel it first")
+            if not self.store.delete_run(run_id):
+                return None
+            for table in (
+                self._cancel_flags, self._agent_status, self._agent_usage, self._activity,
+            ):
+                table.pop(run_id, None)
+        snapshot_ref_deleted = False
+        snapshots = WorkspaceSnapshots(self.settings.workspace)
+        if snapshots.unavailable_reason() is None:
+            try:
+                snapshot_ref_deleted = snapshots.delete_ref(run_id)
+            except SnapshotError:
+                pass  # The run is gone either way; a stray ref is harmless.
+        return {"id": run_id, "deleted": True, "snapshot_ref_deleted": snapshot_ref_deleted}
 
     def decide_approval(
         self, run_id: str, approval_id: str, decision: str, answer: str | None = None

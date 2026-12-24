@@ -180,6 +180,23 @@ class ServerTests(unittest.TestCase):
                 thread.join(timeout=10)
                 self.assertFalse(thread.is_alive())
 
+    def test_delete_endpoint(self):
+        headers = {"Content-Type": "application/json"}
+        status, run = self.request("POST", "/api/runs", json.dumps({"task": "t", "workflow": "analysis"}), headers)
+        self.assertEqual(status, 201, run)
+        wait_for_run(self.manager, run["id"])
+        status, body = self.request("POST", f"/api/runs/{run['id']}/delete", "{}", headers)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["deleted"])
+        status, _ = self.request("GET", f"/api/runs/{run['id']}")
+        self.assertEqual(status, 404)
+        status, _ = self.request("POST", f"/api/runs/{run['id']}/delete", "{}", headers)
+        self.assertEqual(status, 404)
+        # Without JSON, as a cross-site form would send it.
+        status, _ = self.request("POST", "/api/runs/x/delete", "a=b",
+                                 {"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(status, 403)
+
     def test_foreign_host_is_refused(self):
         # DNS rebinding: the browser sends the attacker's host name.
         status, _ = self.request("GET", "/api/runs", headers={"Host": f"evil.example:{self.port}"})
@@ -1343,6 +1360,38 @@ class ResumeTests(unittest.TestCase):
             with self.assertRaises(RunNotResumable):
                 manager.resume_run(run["id"])
 
+    def test_delete_removes_a_finished_run_and_refuses_a_running_one(self):
+        from app.workflow import RunNotDeletable
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            self.assertIsNone(manager.delete_run("nope"))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"], approve=False, timeout=0.3)
+            self.assertIn(detail["status"], {"running", "waiting_approval", "queued"})
+            with self.assertRaises(RunNotDeletable):
+                manager.delete_run(run["id"])
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed")
+            other = manager.create_run("Keep me", workflow="analysis")
+            wait_for_run(manager, other["id"])
+
+            result = manager.delete_run(run["id"])
+            self.assertEqual(result, {"id": run["id"], "deleted": True,
+                                      "snapshot_ref_deleted": False})
+            self.assertIsNone(manager.get_run_detail(run["id"]))
+            self.assertEqual([r["id"] for r in manager.store.list_runs()], [other["id"]])
+            with sqlite3.connect(manager.settings.database) as conn:
+                for table in ("events", "approvals", "checkpoints", "step_journal", "snapshots"):
+                    count = conn.execute(
+                        f"SELECT COUNT(*) FROM {table} WHERE run_id = ?", (run["id"],)
+                    ).fetchone()[0]
+                    self.assertEqual(count, 0, table)
+                self.assertGreater(conn.execute(
+                    "SELECT COUNT(*) FROM events WHERE run_id = ?", (other["id"],)
+                ).fetchone()[0], 0)
+            self.assertIsNone(manager.delete_run(run["id"]))
+
     def test_run_left_running_by_restart_is_interrupted_and_resumable(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1914,6 +1963,21 @@ class WorkspaceSnapshotTests(CrashTestCase):
             self.assertEqual(git_out(workspace, "show", f"{restored['before_restore']}:greet.py"), "broken\n")
             # The step started over: its journal was dropped with the restore.
             self.assertEqual(manager.provider.developer_turns, [0, 1, 2])
+
+    def test_delete_run_removes_its_snapshot_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = self._git_workspace(root)
+            manager = WorkflowManager(self._settings(root))
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            ref = f"refs/agent-team/runs/{run['id']}"
+            self.assertIn(ref, git_out(workspace, "for-each-ref", "refs/agent-team"))
+            result = manager.delete_run(run["id"])
+            self.assertTrue(result["snapshot_ref_deleted"])
+            self.assertEqual(git_out(workspace, "for-each-ref", "refs/agent-team"), "")
+            self.assertEqual(manager.store.list_snapshots(run["id"]), [])
 
     def test_non_git_workspace_skips_snapshots(self):
         from app.workflow import RunNotResumable

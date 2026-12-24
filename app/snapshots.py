@@ -88,6 +88,17 @@ class WorkspaceSnapshots:
             raise SnapshotError(f"git {args[0]} failed: {completed.stderr.strip()[:2000]}")
         return completed.stdout
 
+    def delete_ref(self, run_id: str) -> bool:
+        """Delete the run's snapshot ref; True if there was one.
+
+        The commits stay until git's own garbage collection removes them.
+        """
+        ref = self.ref_for(run_id)
+        if self._rev(ref) is None:
+            return False
+        self._git("update-ref", "-d", ref)
+        return True
+
     def _rev(self, name: str) -> str | None:
         out = self._git("rev-parse", "-q", "--verify", name + "^{commit}", check=False).strip()
         return out or None

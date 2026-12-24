@@ -202,5 +202,19 @@ OPENAPI = {
                 "responses": {"200": {"description": "Cancellation requested"}},
             }
         },
+        "/api/runs/{run_id}/delete": {
+            "post": {
+                "summary": "Delete a stopped run with its events, approvals, checkpoints, "
+                           "journal and workspace snapshot ref",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "Run deleted"},
+                    "404": {"description": "Run not found"},
+                    "409": {"description": "Run is still in progress"},
+                },
+            }
+        },
     },
 }

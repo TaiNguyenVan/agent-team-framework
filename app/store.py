@@ -207,6 +207,20 @@ class Store:
             row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
         return dict(row) if row else None
 
+    def delete_run(self, run_id: str) -> bool:
+        """Delete a run and everything stored for it, in one transaction.
+
+        Returns False when there is no such run. Runs that continued from it
+        keep their copy of its result (``prior``) and their ``parent_run_id``.
+        """
+        with self._connection() as conn:
+            deleted = conn.execute("DELETE FROM runs WHERE id = ?", (run_id,)).rowcount
+            if not deleted:
+                return False
+            for table in ("events", "approvals", "checkpoints", "step_journal", "snapshots"):
+                conn.execute(f"DELETE FROM {table} WHERE run_id = ?", (run_id,))
+        return True
+
     def list_runs(self, limit: int = 50) -> list[dict]:
         with self._connection() as conn:
             rows = conn.execute(

@@ -287,7 +287,7 @@ $body = @{ task = "Thêm tính năng health check và viết test"; workflow = "
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/runs -ContentType "application/json" -Body $body
 ```
 
-Các endpoint khác: `GET /api/runs`, `GET /api/runs/{id}`, `GET /api/runs/{id}/events`, `GET /api/runs/{id}/stream` (SSE), `POST /api/runs/{id}/approve`, `POST /api/runs/{id}/cancel`.
+Các endpoint khác: `GET /api/runs`, `GET /api/runs/{id}`, `GET /api/runs/{id}/events`, `GET /api/runs/{id}/stream` (SSE), `POST /api/runs/{id}/approve`, `POST /api/runs/{id}/cancel`, `POST /api/runs/{id}/delete`.
 
 - Tài liệu API đầy đủ: [`docs/api.md`](docs/api.md)
 - OpenAPI JSON khi server đang chạy: `http://127.0.0.1:8765/openapi.json`

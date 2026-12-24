@@ -15,7 +15,7 @@ from .dashboard import DASHBOARD_HTML
 from .openapi import OPENAPI
 from .reports import report_filename, run_report
 from .sandbox import DockerSandbox
-from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
+from .workflow import FINAL_STATUSES, RunNotDeletable, RunNotResumable, WorkflowManager
 
 def _docs_dir() -> Path:
     """docs/ of this repository, or the copy installed with the package."""
@@ -228,6 +228,9 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/cancel", path):
                     run = manager.cancel_run(match.group(1))
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/delete", path):
+                    result = manager.delete_run(match.group(1))
+                    self._send_json(result or {"error": "run not found"}, 200 if result else 404)
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/resume", path):
                     restore = body.get("restore_workspace", False)
                     if not isinstance(restore, bool):
@@ -236,7 +239,7 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
                 else:
                     self._send_json({"error": "not found"}, 404)
-            except RunNotResumable as exc:
+            except (RunNotResumable, RunNotDeletable) as exc:
                 self._send_json({"error": str(exc)}, 409)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)

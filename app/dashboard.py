@@ -29,7 +29,10 @@ DASHBOARD_HTML = r'''<!doctype html>
     .activity { color:var(--muted); font-size:12px; margin-top:4px; }
     .activity.stuck { color:var(--red); font-weight:bold; }
     .runs { max-height:160px; overflow:auto; margin:0 0 10px; }
-    .runitem { display:block; width:100%; text-align:left; margin:0 0 4px; padding:5px 7px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .runrow { display:flex; gap:4px; margin:0 0 4px; }
+    .runitem { display:block; flex:1; min-width:0; text-align:left; margin:0; padding:5px 7px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .rundel { margin:0; padding:5px 8px; color:var(--muted); }
+    .rundel:hover { color:var(--red); border-color:var(--red); }
     .runitem.current { border-color:var(--green); }
     .failed,.interrupted{color:var(--red)} .cancelled{color:var(--muted)} .completed{color:#8fb8dd}
     .approval { border:1px dashed var(--orange); padding:10px; margin:10px 0; white-space:pre-wrap; word-break:break-word; }
@@ -114,7 +117,22 @@ async function loadMeta(){
 }
 async function loadRuns(){
   const runs = (await api('/api/runs')).runs || [];
-  document.getElementById('runs').innerHTML = runs.length ? runs.slice(0,20).map(r=>`<button class="runitem ${r.id===currentRunId?'current':''}" onclick="openRun('${esc(r.id)}')" title="${esc(r.task)}"><span class="${esc(r.status)}">${esc(r.status)}</span> · ${esc(r.workflow)} · ${esc(r.task)}</button>`).join('') : 'Chưa có run.';
+  document.getElementById('runs').innerHTML = runs.length ? runs.slice(0,20).map(r=>`<div class="runrow"><button class="runitem ${r.id===currentRunId?'current':''}" onclick="openRun('${esc(r.id)}')" title="${esc(r.task)}"><span class="${esc(r.status)}">${esc(r.status)}</span> · ${esc(r.workflow)} · ${esc(r.task)}</button>${FINAL.includes(r.status)?`<button class="rundel" onclick="deleteRun('${esc(r.id)}')" title="Xóa run này">✕</button>`:''}</div>`).join('') : 'Chưa có run.';
+}
+async function deleteRun(id){
+  if (!confirm(`Xóa run ${id}? Events, approvals, checkpoints và snapshot của run sẽ bị xóa hẳn. File trong workspace không bị đổi.`)) return;
+  try { await api(`/api/runs/${id}/delete`, {method:'POST', body:'{}'}); }
+  catch (err) { alert(err.message); return; }
+  if (id === currentRunId) {
+    currentRunId = null; shownApprovals = null; shownFixLoop = null; shownReport = null;
+    clearInterval(timer); timer = null;
+    document.getElementById('runInfo').textContent = 'Chưa có run.';
+    for (const box of ['fixLoop','resumeBox','approvals','report']) document.getElementById(box).innerHTML = '';
+    document.getElementById('events').textContent = 'Events sẽ hiện tại đây.';
+    renderTree((await api('/api/agents')).agents, {});
+  }
+  if (continueFrom === id) setContinue(null);
+  await loadRuns();
 }
 async function openRun(id){
   currentRunId = id;
