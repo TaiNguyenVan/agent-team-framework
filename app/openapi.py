@@ -27,7 +27,7 @@ OPENAPI = {
         },
         "/api/workflows": {
             "get": {
-                "summary": "List workflows a run can use (feature, bugfix, code-review, analysis, brainstorming)",
+                "summary": "List workflows a run can use: built-in (feature, bugfix, code-review, analysis, brainstorming), then custom ones from AGENT_WORKFLOWS (custom: true)",
                 "responses": {"200": {"description": "Workflow list"}},
             }
         },

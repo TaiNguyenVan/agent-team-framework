@@ -9,6 +9,7 @@
 - Read-only workflows refuse every tool that needs approval in `ToolExecutor` too, before asking.
 - The run's result as a Markdown report: on the dashboard and at `GET /api/runs/{id}/report`.
 - `ask_user`: in `analysis` and `brainstorming` an agent can ask you a question when something unclear would change its result; the run waits until you answer or skip it on the dashboard (`AGENT_MAX_QUESTIONS`, default 3 per run). Answers survive a restart and are reused on resume.
+- Custom workflows: declare your own workflows in `.json` or `.toml` files (`AGENT_WORKFLOWS`, or `agent-team serve --workflows PATH`), with the agent, title, instructions and tools of each step, parallel groups, a fix loop, `ask_user`, `read_only` and `requires_target`. They run on the same engine, so approvals, the command policy and the read-only guard still apply. Files are checked when the server starts, with every problem listed; `agent-team workflows PATH` checks them without starting it. Examples in `examples/workflows`, docs in `docs/workflows.md`.
 - Start a run from earlier work: `prior` (an analysis or plan you paste) or `continue_from` (a finished run's result). The analysis and brainstorming steps check each claim (CONFIRMED, REFUTED, UNVERIFIED) before building on it.
 
 ### Fixed

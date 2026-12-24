@@ -85,6 +85,8 @@ Thêm một `WorkflowDefinition` trong `app/workflows.py` và đưa vào `WORKFL
 
 Dashboard và `GET /api/workflows` tự hiện workflow mới; `test_workflows_are_consistent` kiểm tra agent và tool đều tồn tại.
 
+Không muốn sửa code thì khai báo workflow trong file và đặt `AGENT_WORKFLOWS`: xem [Workflow tự tạo](workflows.md). `app/custom_workflows.py` đọc file, kiểm tra và tạo cùng `WorkflowDefinition` (có `source` là tên file); `WorkflowManager.workflows` gộp workflow có sẵn và workflow tự tạo, `create_run`, `resume_run`, `/api/workflows` và báo cáo đều đọc từ đó.
+
 ## 5. Thêm provider mới
 
 Provider cần một method:

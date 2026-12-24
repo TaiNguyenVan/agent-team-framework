@@ -123,6 +123,9 @@ class Settings:
     anthropic: AnthropicConfig = field(default_factory=AnthropicConfig)
     # JSON file of MCP servers whose tools agents may use (app/mcp.py).
     mcp_config: Path | None = None
+    # A .json/.toml file, or a folder of them, with custom workflows
+    # (app/custom_workflows.py).
+    workflows_path: Path | None = None
     # Run the steps of a parallel group (WorkflowStep.group) at the same time.
     parallel_steps: bool = True
     # A run that writes waits while another run holds the same workspace.
@@ -206,6 +209,7 @@ class Settings:
             endpoints=endpoints,
             anthropic=anthropic_config_from_env(stream=stream, timeout=request_timeout),
             mcp_config=_env_path("AGENT_MCP_CONFIG"),
+            workflows_path=_env_path("AGENT_WORKFLOWS"),
             parallel_steps=_env_bool("AGENT_PARALLEL", True),
             workspace_lock=_env_bool("AGENT_WORKSPACE_LOCK", True),
         )
@@ -292,6 +296,7 @@ class Settings:
             "sandbox_network": self.sandbox_network if self.sandbox == "docker" else None,
             "command_timeout_seconds": self.command_timeout_seconds,
             "mcp_config": bool(self.mcp_config),
+            "custom_workflows": bool(self.workflows_path),
             "parallel_steps": self.parallel_steps,
             "workspace_lock": self.workspace_lock,
             "recording": bool(self.record_path),

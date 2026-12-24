@@ -1,0 +1,35 @@
+{
+  "id": "security-review",
+  "name": "Security review",
+  "description": "Read-only security review of the workspace: inputs, weaknesses, secrets and dependencies, ranked by severity. Nothing is changed.",
+  "read_only": true,
+  "result_agent": "qa",
+  "steps": [
+    {
+      "agent": "analyzer",
+      "title": "Map entry points and trust boundaries",
+      "instructions": "List every place that takes outside input (HTTP handlers, CLI arguments, files, environment variables) and where that input goes. Cite files and lines. Do not judge yet.",
+      "tools": ["list_files", "read_file", "search_text", "ask_user"]
+    },
+    {
+      "agent": "investigator",
+      "title": "Find weaknesses",
+      "instructions": "From the entry points found earlier, look for injection, path traversal, missing authorization, unsafe deserialization and secrets in code. For each finding: file:line, how it could be exploited, and how sure you are.",
+      "tools": ["list_files", "read_file", "search_text", "git_log"],
+      "group": "look"
+    },
+    {
+      "agent": "researcher",
+      "title": "Check dependencies and configuration",
+      "instructions": "List third-party dependencies and their pinned versions, risky defaults in configuration, and anything that runs with more rights than it needs. Mark what you could not verify as unverified.",
+      "tools": ["list_files", "read_file", "search_text"],
+      "group": "look"
+    },
+    {
+      "agent": "qa",
+      "title": "Security findings and verdict",
+      "instructions": "Merge the findings, drop duplicates and anything without evidence, and rank them (critical, high, medium, low) with file:line and a suggested fix in words. Finish with PASS or NEEDS WORK. You cannot change files or run commands.",
+      "tools": ["read_file", "search_text"]
+    }
+  ]
+}

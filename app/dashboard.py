@@ -106,7 +106,7 @@ async function loadMeta(){
   const agents = await api('/api/agents');
   renderTree(agents.agents, {});
   workflows = (await api('/api/workflows')).workflows;
-  document.getElementById('workflow').innerHTML = workflows.map(w=>`<option value="${esc(w.id)}">${esc(w.name)}</option>`).join('');
+  document.getElementById('workflow').innerHTML = workflows.map(w=>`<option value="${esc(w.id)}">${esc(w.name)}${w.custom?' (tự tạo)':''}</option>`).join('');
   onWorkflowChange();
   await loadRuns();
 }
@@ -127,7 +127,7 @@ function selectedWorkflow(){
 function onWorkflowChange(){
   const w = selectedWorkflow();
   if (!w) return;
-  document.getElementById('workflowInfo').textContent = `${w.description} (${w.agents.length} agents${w.read_only?', read-only':''})`;
+  document.getElementById('workflowInfo').textContent = `${w.description} (${w.agents.length} agents${w.read_only?', read-only':''}${w.fix_loop?', có vòng sửa lỗi':''}${w.custom?`, workflow tự tạo từ ${w.source}`:''})`;
   document.getElementById('targetBox').style.display = w.requires_target ? '' : 'none';
   if (!currentRunId) renderTree(agentsCache, Object.fromEntries(allAgentIds().map(id => [id, w.agents.includes(id)?'idle':'skipped'])));
 }

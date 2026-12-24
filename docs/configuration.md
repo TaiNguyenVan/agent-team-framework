@@ -58,6 +58,7 @@ Hệ thống đọc cấu hình từ biến môi trường. Không cần file `.
 | `AGENT_PARALLEL` | `1` | Chạy cùng lúc các bước trong một nhóm song song (Researcher, Analyzer, Investigator; ba bước test của `feature`). `0` để chạy lần lượt |
 | `AGENT_WORKSPACE_LOCK` | `1` | Run có ghi file chờ khi run khác đang dùng cùng workspace, kể cả run của server khác trên máy này. `0` để tắt |
 | `AGENT_MCP_CONFIG` | Rỗng | File JSON khai báo MCP server mà agent được dùng tool. Xem [Nối MCP server](mcp.md) |
+| `AGENT_WORKFLOWS` | Rỗng | File `.json`/`.toml`, hoặc thư mục chứa các file đó, khai báo workflow tự tạo. Đọc khi server khởi động; file lỗi thì server không chạy. Xem [Workflow tự tạo](workflows.md) |
 | `AGENT_RECORD` | Rỗng | Đường dẫn file `.jsonl`. Mọi câu trả lời của model được ghi thêm vào file này, để phát lại sau. Xem [Eval chất lượng](evals.md) |
 | `AGENT_REPLAY` | Rỗng | Đường dẫn một recording. Server trả lời mọi lần gọi model từ file này thay vì gọi model |
 | `AGENT_SANDBOX_USER` | Tự chọn | User chạy lệnh trong container. Mặc định là uid:gid của bạn trên Linux/macOS, `1000:1000` trên Windows |

@@ -4558,3 +4558,398 @@ class PriorWorkTests(CrashTestCase):
         from app.dashboard import DASHBOARD_HTML
         for text in ("questionHtml", "continue_from", "id=\"prior\""):
             self.assertIn(text, DASHBOARD_HTML)
+
+
+EXAMPLE_WORKFLOWS = Path(__file__).resolve().parent.parent / "examples" / "workflows"
+
+
+def custom_workflow(**overrides):
+    """A small valid custom workflow; overrides replace top-level keys."""
+    data = {
+        "id": "two-step",
+        "name": "Two step",
+        "description": "Analyzer then QA.",
+        "steps": [
+            {"agent": "analyzer", "title": "Look", "instructions": "Look closely.",
+             "tools": ["list_files", "read_file"]},
+            {"agent": "qa", "title": "Verdict"},
+        ],
+    }
+    data.update(overrides)
+    return data
+
+
+class CustomWorkflowFileTests(unittest.TestCase):
+    """Loading and checking AGENT_WORKFLOWS files (app/custom_workflows.py)."""
+
+    def _write(self, folder: Path, name: str, data, encoding="utf-8") -> Path:
+        path = folder / name
+        text = data if isinstance(data, str) else json.dumps(data)
+        path.write_text(text, encoding=encoding)
+        return path
+
+    def test_examples_load_and_keep_their_promises(self):
+        from app.custom_workflows import load_workflows
+        workflows = {w.id: w for w in load_workflows(EXAMPLE_WORKFLOWS)}
+        self.assertEqual(set(workflows), {"security-review", "quick-fix"})
+        review = workflows["security-review"]
+        self.assertTrue(review.read_only)
+        self.assertEqual(review.source, "security-review.json")
+        self.assertEqual(review.public_dict()["parallel_groups"], [["investigator", "researcher"]])
+        for step in review.steps:
+            tools = effective_tools(review, step, AGENT_BY_ID[step.agent_id])
+            self.assertFalse(set(tools) & APPROVAL_REQUIRED, step.agent_id)
+        fix = workflows["quick-fix"]
+        self.assertFalse(fix.read_only)
+        self.assertEqual(fix.fix_loop.fixer, "developer")
+        self.assertEqual(fix.fix_loop.gates, ("unit-test", "qa"))
+        self.assertTrue(fix.is_gate(fix.agent_ids.index("qa")))
+        self.assertEqual(fix.result_agent, "qa")
+        public = fix.public_dict()
+        self.assertTrue(public["custom"])
+        self.assertEqual(public["source"], "quick-fix.toml")
+        # Built-in workflows are unchanged and not marked custom.
+        self.assertFalse(WORKFLOWS["feature"].public_dict()["custom"])
+
+    def test_every_problem_is_listed_with_its_step(self):
+        from app.custom_workflows import WorkflowFileError, parse_document
+        bad = {
+            "id": "bad-one",
+            "colour": "red",
+            "read_only": True,
+            "fix_loop": {"fixer": "developer", "gates": ["po"]},
+            "result_agent": "architect",
+            "steps": [
+                {"agent": "po", "title": "Frame", "tools": ["write_file", "fly", "mcp__x__y"]},
+                {"agent": "nobody", "title": "Who"},
+                {"agent": "po", "title": "Again"},
+                {"agent": "developer", "title": "Fix", "group": "g1"},
+                {"agent": "analyzer", "title": "Look", "group": "g2"},
+                {"agent": "researcher", "title": "Dig", "group": "g1"},
+                {"agent": "qa"},
+            ],
+        }
+        with self.assertRaises(WorkflowFileError) as caught:
+            parse_document(bad, "bad.json")
+        message = str(caught.exception)
+        for expected in (
+            "unknown key(s) 'colour'",
+            "step 1 (po): 'write_file' changes the workspace, so a read_only workflow cannot grant it",
+            "step 1 (po): unknown tool 'fly'",
+            "MCP tools are not listed here",
+            "step 2: 'agent': unknown agent 'nobody'",
+            "step 3 (po): agent 'po' is already step 1",
+            "group 'g2' has one step",
+            "the steps of group 'g1' must be next to each other",
+            "step 7 (qa): 'title' is required",
+            "'result_agent' 'architect' is not one of the steps",
+            "a read_only workflow cannot fix anything",
+            "the fixer 'developer' must not be in a parallel group",
+            "gate 'po' must come after the fixer 'developer'",
+        ):
+            self.assertIn(expected, message)
+        self.assertTrue(message.startswith("bad.json: "), message)
+
+    def test_ids_are_checked(self):
+        from app.custom_workflows import WorkflowFileError, parse_document
+        for workflow_id, expected in (
+            ("feature", "is a built-in workflow"),
+            ("Has Spaces", "'id' is required"),
+            (None, "'id' is required"),
+        ):
+            data = custom_workflow(id=workflow_id)
+            with self.assertRaises(WorkflowFileError) as caught:
+                parse_document(data, "x.json")
+            self.assertIn(expected, str(caught.exception), workflow_id)
+        with self.assertRaises(WorkflowFileError) as caught:
+            parse_document({"workflows": [custom_workflow(), custom_workflow()]}, "x.json")
+        self.assertIn("used twice in this file", str(caught.exception))
+
+    def test_last_parallel_group_needs_a_result_agent(self):
+        from app.custom_workflows import WorkflowFileError, parse_document
+        steps = [
+            {"agent": "analyzer", "title": "A", "group": "end"},
+            {"agent": "qa", "title": "B", "group": "end"},
+        ]
+        with self.assertRaises(WorkflowFileError) as caught:
+            parse_document(custom_workflow(steps=steps), "x.json")
+        self.assertIn("name 'result_agent'", str(caught.exception))
+        [workflow] = parse_document(custom_workflow(steps=steps, result_agent="qa"), "x.json")
+        self.assertEqual(workflow.result_agent, "qa")
+        self.assertEqual(workflow.unit_end(0), 2)
+
+    def test_bom_utf16_bad_json_and_toml_files(self):
+        from app.custom_workflows import WorkflowFileError, load_workflows
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Windows PowerShell 5.1 writes a byte order mark.
+            bom = self._write(root, "bom.json", custom_workflow(), encoding="utf-8-sig")
+            self.assertEqual(load_workflows(bom)[0].id, "two-step")
+            toml = self._write(
+                root, "bom.toml",
+                'id = "toml-one"\n\n[[steps]]\nagent = "qa"\ntitle = "Check"\n',
+                encoding="utf-8-sig",
+            )
+            [workflow] = load_workflows(toml)
+            self.assertEqual((workflow.id, workflow.name, workflow.result_agent), ("toml-one", "toml-one", "qa"))
+            utf16 = self._write(root, "wide.json", custom_workflow(), encoding="utf-16")
+            with self.assertRaises(WorkflowFileError) as caught:
+                load_workflows(utf16)
+            self.assertIn("UTF-16; save it as UTF-8", str(caught.exception))
+            broken = self._write(root, "broken.json", '{"id": "x",\n  "steps": [}\n')
+            with self.assertRaises(WorkflowFileError) as caught:
+                load_workflows(broken)
+            self.assertIn("not valid JSON", str(caught.exception))
+            self.assertIn("line 2", str(caught.exception))
+            bad_toml = self._write(root, "broken.toml", "id = \n")
+            with self.assertRaises(WorkflowFileError) as caught:
+                load_workflows(bad_toml)
+            self.assertIn("not valid TOML", str(caught.exception))
+            yaml = self._write(root, "flow.yaml", "id: x\n")
+            with self.assertRaises(WorkflowFileError) as caught:
+                load_workflows(yaml)
+            self.assertIn(".json or .toml", str(caught.exception))
+            with self.assertRaises(WorkflowFileError) as caught:
+                load_workflows(root / "missing")
+            self.assertIn("no such file or folder", str(caught.exception))
+
+    def test_folder_loads_in_name_order_and_refuses_a_repeated_id(self):
+        from app.custom_workflows import WorkflowFileError, all_workflows, load_workflows
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(root, "b.json", custom_workflow(id="bee"))
+            self._write(root, "A.json", {"workflows": [custom_workflow(id="ay")]})
+            self._write(root, "notes.txt", "not a workflow")
+            self.assertEqual([w.id for w in load_workflows(root)], ["ay", "bee"])
+            ids = list(all_workflows(root))
+            self.assertEqual(ids[:5], list(WORKFLOWS))
+            self.assertEqual(ids[5:], ["ay", "bee"])
+            self._write(root, "c.json", custom_workflow(id="ay"))
+            with self.assertRaises(WorkflowFileError) as caught:
+                load_workflows(root)
+            self.assertIn("'ay' is already used in A.json", str(caught.exception))
+            self.assertIn("c.json", str(caught.exception))
+            self.assertEqual(load_workflows(Path(tmp) / "b.json")[0].id, "bee")
+        self.assertEqual(all_workflows(None), WORKFLOWS)
+
+    def test_cli_checks_files(self):
+        import contextlib
+        import io
+        from app.cli import main
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(main(["workflows", str(EXAMPLE_WORKFLOWS)]), 0)
+        self.assertIn("security-review - Security review (custom, security-review.json; read-only)", out.getvalue())
+        self.assertIn("investigator + analyzer -> developer", out.getvalue())
+        self.assertIn("7 workflows (2 custom", out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = self._write(Path(tmp), "bad.json", custom_workflow(id="feature"))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(["workflows", str(bad)]), 2)
+            self.assertIn("is a built-in workflow", err.getvalue())
+
+
+class CustomWorkflowRunTests(CrashTestCase):
+    """Custom workflows run on the same engine with the same safety rules."""
+
+    def _manager(self, root: Path, *workflows, **extra) -> WorkflowManager:
+        folder = root / "workflows"
+        folder.mkdir(parents=True, exist_ok=True)
+        for number, data in enumerate(workflows):
+            (folder / f"w{number}.json").write_text(json.dumps(data), encoding="utf-8")
+        return WorkflowManager(self._settings(root, snapshots=False, workflows_path=folder, **extra))
+
+    def test_custom_workflow_runs_its_steps_and_is_listed(self):
+        from app.reports import run_report
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, custom_workflow())
+            listed = {w["id"]: w for w in manager.workflow_list()}
+            self.assertEqual(list(listed)[:5], list(WORKFLOWS))
+            self.assertTrue(listed["two-step"]["custom"])
+            self.assertEqual(listed["two-step"]["agents"], ["analyzer", "qa"])
+            run = manager.create_run("Check the greeting", workflow="two-step")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            started = [e for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+            self.assertEqual([e["agent_id"] for e in started], ["analyzer", "qa"])
+            self.assertEqual(started[0]["message"], "Look")
+            self.assertEqual(detail["agent_status"]["developer"], "skipped")
+            self.assertIn("qa output", detail["result"])
+            report = run_report(manager.store.get_run(run["id"]), manager.workflows)
+            self.assertTrue(report.startswith("# Two step report\n"), report[:40])
+            with self.assertRaises(ValueError) as caught:
+                manager.create_run("t", workflow="nope")
+            self.assertIn("two-step", str(caught.exception))
+
+    def test_step_instructions_reach_the_prompt_and_tools_are_limited(self):
+        from app.provider import MockProvider
+
+        class Seeing(MockProvider):
+            def __init__(self):
+                self.prompts, self.tools = {}, {}
+
+            def chat(self, messages, tools=None, on_activity=None):
+                agent = agent_of(messages)
+                self.prompts[agent] = messages[1]["content"]
+                self.tools[agent] = sorted(t["function"]["name"] for t in tools or [])
+                return super().chat(messages, tools, on_activity)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = self._manager(Path(tmp), custom_workflow())
+            manager.provider = Seeing()
+            run = manager.create_run("Check it", workflow="two-step")
+            self.assertEqual(wait_for_run(manager, run["id"], approve=False)["status"], "completed")
+            self.assertIn("# Your stage\nLook\n\nLook closely.", manager.provider.prompts["analyzer"])
+            self.assertIn("# Workflow\nTwo step: Analyzer then QA.", manager.provider.prompts["analyzer"])
+            self.assertEqual(manager.provider.tools["analyzer"], ["list_files", "read_file"])
+            # No tools listed: the agent's own tools.
+            self.assertEqual(manager.provider.tools["qa"], sorted(AGENT_BY_ID["qa"].tools))
+
+    def test_read_only_custom_workflow_changes_nothing(self):
+        data = custom_workflow(
+            id="look-only",
+            read_only=True,
+            steps=[
+                {"agent": "developer", "title": "Suggest a fix"},
+                {"agent": "unit-test", "title": "Suggest a test", "tools": ["read_file", "ask_user"]},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, data)
+            manager.provider = WriteEverywhereTeam()
+            run = manager.create_run("Fix the crash", workflow="look-only")
+            detail = wait_for_run(manager, run["id"], approve=True)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["approvals"], [])
+            self.assertFalse((root / "workspace" / "fixed.py").exists())
+            for agent_id, tools in manager.provider.seen_tools.items():
+                self.assertNotIn("write_file", tools, agent_id)
+                self.assertNotIn("run_command", tools, agent_id)
+            self.assertEqual(manager.provider.seen_tools["unit-test"], ["ask_user", "read_file"])
+            errors = [e for e in detail["events"] if e["type"] == "TOOL_CALL_ERROR"]
+            self.assertEqual(len(errors), 4)
+            self.assertNotIn("WORKSPACE_LOCK_WAIT", [e["type"] for e in detail["events"]])
+
+    def test_writes_still_need_approval_and_ungranted_tools_are_refused(self):
+        granted = custom_workflow(
+            id="build",
+            steps=[{"agent": "developer", "title": "Build", "tools": ["read_file", "write_file"]}],
+        )
+        not_granted = custom_workflow(
+            id="build-read",
+            steps=[{"agent": "developer", "title": "Build", "tools": ["read_file"]}],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, granted, not_granted)
+            run = manager.create_run("Make the demo file", workflow="build")
+            deadline = time.time() + 10
+            pending = []
+            while time.time() < deadline and not pending:
+                pending = [a for a in manager.get_run_detail(run["id"])["approvals"] if a["status"] == "pending"]
+                time.sleep(0.02)
+            self.assertEqual([a["action"] for a in pending], ["write_file"])
+            output = root / "workspace" / "AGENT_DEMO_OUTPUT.md"
+            self.assertFalse(output.exists())
+            manager.decide_approval(run["id"], pending[0]["id"], "rejected")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertFalse(output.exists())
+
+            run = manager.create_run("Make the demo file", workflow="build-read")
+            detail = wait_for_run(manager, run["id"], approve=True)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["approvals"], [])
+            self.assertFalse(output.exists())
+            errors = [e for e in detail["events"] if e["type"] == "TOOL_CALL_ERROR"]
+            self.assertIn("Tool not available in this stage: write_file", errors[0]["data"]["output"])
+
+    def test_custom_fix_loop_and_resume(self):
+        from app.provider import MockProvider, ProviderError
+        data = custom_workflow(
+            id="fix-it",
+            fix_loop={"fixer": "developer", "gates": ["qa"]},
+            steps=[
+                {"agent": "developer", "title": "Fix"},
+                {"agent": "qa", "title": "Check"},
+            ],
+        )
+
+        class FailOnceThenBreak(MockProvider):
+            def __init__(self):
+                self.qa_calls = 0
+                self.broke = False
+
+            def chat(self, messages, tools=None, on_activity=None):
+                agent = agent_of(messages)
+                if agent == "qa":
+                    self.qa_calls += 1
+                    if self.qa_calls == 1:
+                        from app.provider import ChatResult
+                        return ChatResult(content="Broken.\n\nVERDICT: FAIL")
+                    if not self.broke:
+                        self.broke = True
+                        raise ProviderError("endpoint broke", retryable=False)
+                return super().chat(messages, tools, on_activity)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manager = self._manager(root, data, max_retries=0)
+            manager.provider = FailOnceThenBreak()
+            run = manager.create_run("Fix it", workflow="fix-it")
+            detail = wait_for_run(manager, run["id"], approve=True)
+            self.assertEqual(detail["status"], "failed", detail.get("error"))
+            self.assertIn("FIX_ATTEMPT_STARTED", [e["type"] for e in detail["events"]])
+            self.assertTrue(detail["resumable"])
+            # A new server process reads the same file again and resumes.
+            manager = self._manager(root, data)
+            manager.provider = MockProvider()
+            manager.resume_run(run["id"])
+            detail = wait_for_run(manager, run["id"], approve=True)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+
+    def test_bad_file_stops_the_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValueError) as caught:
+                self._manager(root, custom_workflow(steps=[]))
+            self.assertIn("'steps' must be a non-empty list", str(caught.exception))
+            self.assertFalse((root / "data" / "test.db").exists())
+
+    def test_api_lists_custom_workflows_and_starts_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            manager = self._manager(root, custom_workflow(), port=port)
+            server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(manager, manager.settings))
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                def call(method, path, body=None):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    headers = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
+                    conn.request(method, path, body=json.dumps(body) if body else None, headers=headers)
+                    response = conn.getresponse()
+                    data = response.read()
+                    conn.close()
+                    return response.status, data
+                status, data = call("GET", "/api/workflows")
+                self.assertEqual(status, 200)
+                listed = {w["id"]: w for w in json.loads(data)["workflows"]}
+                self.assertEqual(listed["two-step"]["source"], "w0.json")
+                status, data = call("POST", "/api/runs", {"task": "t", "workflow": "two-step"})
+                self.assertEqual(status, 201, data)
+                run_id = json.loads(data)["id"]
+                self.assertEqual(wait_for_run(manager, run_id)["status"], "completed")
+                status, data = call("GET", f"/api/runs/{run_id}/report")
+                self.assertEqual(status, 200)
+                self.assertTrue(data.decode("utf-8").startswith("# Two step report"))
+            finally:
+                server.shutdown()
+                server.server_close()
+        from app.dashboard import DASHBOARD_HTML
+        self.assertIn("w.custom", DASHBOARD_HTML)
