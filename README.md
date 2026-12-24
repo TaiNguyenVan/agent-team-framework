@@ -32,7 +32,7 @@ It is meant to run right away, to be easy to read, and to grow step by step. Eve
 - Retries with backoff for temporary model errors; failed, cancelled or interrupted runs can be resumed from the middle of a step without calling the model again, rerunning tools or asking for approvals already given
 - Git snapshots of the workspace after each step (when the workspace is a git repository), so a resume can restore a clean state; optional automatic resume at startup
 - Streaming and a heartbeat: the dashboard shows when data last arrived and warns when an agent may be stuck
-- Token counts and timing per agent, per model and per run
+- Token counts, timing and tokens per second per agent, per model and per run
 - A quality eval on recorded model answers that runs in CI
 
 > This is **version 0.2**, not a finished product. See [Limits](#limits).

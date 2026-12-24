@@ -211,6 +211,7 @@ Các trường chính:
 | `agents` | Cây agent để dashboard render |
 | `token_usage` | Số token theo từng agent và tổng của run, xem bên dưới |
 | `timing` | Thời gian gọi model và tool theo từng agent, tổng của run và các lần gọi chậm nhất, xem bên dưới |
+| `token_speed` | Tốc độ sinh token (tokens/s) theo từng agent, từng model và cả run, xem bên dưới |
 | `checkpoints` | Các bước đã xong: `step_index`, `agent_id`, `created_at` |
 | `resumable` | `true` nếu run có thể Resume ngay. Run dừng vì vẫn FAIL sau mọi lần sửa thì không Resume được |
 | `fix_loop` | Vòng sửa lỗi của workflow, hoặc `null` nếu workflow không có (ví dụ `code-review`), xem bên dưới |
@@ -309,6 +310,31 @@ Trước khi hỏi duyệt `write_file`, đường dẫn được kiểm tra (tr
 - `step_ms` là thời gian thực của lần chạy cuối của bước, từ `AGENT_STARTED` tới `AGENT_FINISHED`, gồm cả chờ duyệt; `null` khi bước chưa xong.
 - `slowest` có tối đa 10 lần gọi, lâu nhất trước.
 - Tổng được tính từ event `MODEL_CALL_FINISHED`, `TOOL_CALL_FINISHED` và `TOOL_CALL_ERROR`, nên vẫn còn sau khi restart và tính cả thời gian đã chạy trước một lần Resume. Lần gọi được dùng lại từ nhật ký bước không tạo event mới, nên không bị tính hai lần.
+
+### Tốc độ token
+
+`token_speed` có dạng:
+
+```json
+{
+  "agents": {
+    "developer": {
+      "output_tokens": 1840, "model_ms": 24500, "model_calls": 3,
+      "tokens_per_second": 75.1, "streamed_calls": 3, "first_token_ms": 1900,
+      "generation_tokens_per_second": 98.7, "estimated": false
+    }
+  },
+  "by_model": {"openai:gpt-5.1": {"output_tokens": 5200, "model_ms": 70100, "model_calls": 9, "tokens_per_second": 74.2, "streamed_calls": 9, "first_token_ms": 2100, "generation_tokens_per_second": 95.3, "estimated": false}},
+  "total": {"output_tokens": 5200, "model_ms": 70100, "model_calls": 9, "tokens_per_second": 74.2, "streamed_calls": 9, "first_token_ms": 2100, "generation_tokens_per_second": 95.3, "estimated": false}
+}
+```
+
+- `tokens_per_second` = số token ra (`output_tokens`) / thời gian gọi model (`model_ms`). `model_ms` ở đây chỉ tính lần thử đã trả lời (`attempt_ms` của `MODEL_CALL_FINISHED`), không gồm các lần thử lỗi và thời gian chờ thử lại, nên khác `timing.model_ms`. Nó vẫn gồm thời gian model đọc prompt trước token đầu tiên.
+- Khi lần gọi được stream, `first_token_ms` là thời gian trung bình tới token đầu tiên và `generation_tokens_per_second` = token ra / (thời gian gọi − thời gian tới token đầu): tốc độ viết câu trả lời. Không stream thì hai trường này là `null`. `streamed_calls` là số lần gọi có đo được.
+- Tổng chia tổng token cho tổng thời gian, nên lần gọi dài nặng ký hơn lần gọi ngắn. Thời gian dưới 50 ms thì tốc độ là `null` vì quá ngắn để đo (mock mode trả lời gần như ngay).
+- Endpoint không báo `usage` thì số token là ước tính (khoảng 4 ký tự một token) và tốc độ cũng vậy: `estimated` là `true`, dashboard hiện `~` và "(ước tính)".
+- `by_model` theo `data.model` của từng lần gọi (`provider:model`).
+- Tính từ event `MODEL_CALL_FINISHED`, nên vẫn còn sau khi restart và không tính hai lần lần gọi được dùng lại từ nhật ký bước. Event ghi trước khi có `attempt_ms` thì dùng `duration_ms − retry_wait_ms`, vẫn gồm thời gian của lần thử lỗi.
 
 ### Fix loop
 
@@ -555,7 +581,7 @@ http://127.0.0.1:8765/docs/architecture.md
 | `WORKSPACE_LOCK_ACQUIRED` | Workspace đã rảnh, run bắt đầu |
 | `AGENT_STARTED` | Agent bắt đầu stage. `data.fix_attempt` là lần sửa đang chạy (0 là lần đầu), `data.model` là `provider:model` agent dùng |
 | `AGENT_FINISHED` | Agent hoàn thành, `data.output` chứa handoff, `data.usage` chứa token của agent, `data.timing` chứa thời gian của lần chạy này: `wall_ms`, `model_ms`, `model_calls`, `tool_ms`, `tool_calls`, `retry_wait_ms`, `approval_wait_ms`, `active_ms`, `replayed_model_calls`, `replayed_tool_calls`. `data.gate` (bước này có được hỏi VERDICT không), `data.verdict` (`pass`, `fail` hoặc `null`; chỉ gate mới có), `data.fix_attempt`, `data.tool_calls_skipped` |
-| `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage`, `data.model` |
+| `MODEL_CALL_FINISHED` | Một lần gọi model xong. `data.turn`, `data.duration_ms`, `data.attempts`, `data.retry_wait_ms`, `data.attempt_ms` (thời gian của lần thử đã trả lời), `data.first_data_ms`, `data.streaming`, `data.tool_calls` (số tool call model yêu cầu), `data.usage`, `data.model`, `data.speed` (tốc độ của lần gọi này: `output_tokens`, `call_ms`, `tokens_per_second`, `first_token_ms`, `generation_tokens_per_second`, `estimated`) |
 | `TOOL_CALL_STARTED` | Agent gọi tool |
 | `TOOL_CALL_FINISHED` | Tool chạy xong. `data.duration_ms` (không gồm chờ duyệt), `data.approval_wait_ms` (`null` nếu tool không cần duyệt), `data.turn` |
 | `TOOL_CALL_ERROR` | Tool lỗi. Cùng các trường thời gian như `TOOL_CALL_FINISHED` |

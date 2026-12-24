@@ -36,6 +36,8 @@ DASHBOARD_HTML = r'''<!doctype html>
     .approval pre { margin:6px 0; padding:6px; background:#070a0d; border:1px solid #1d2731; white-space:pre-wrap; word-break:break-word; max-height:420px; overflow:auto; }
     .diff .add { color:var(--green); } .diff .del { color:var(--red); } .diff .hunk { color:var(--purple); } .diff .meta { color:var(--muted); }
     .timing { color:#8fb8dd; font-size:12px; margin-top:4px; }
+    .speed { color:#d6b36a; font-size:12px; margin-top:4px; }
+    .speed .est { color:var(--muted); font-style:italic; }
     .slowest { margin:4px 0 0; padding-left:16px; color:#8fb8dd; font-size:12px; }
     .verdict { font-size:12px; margin-top:4px; } .verdict.pass{color:var(--green)} .verdict.fail{color:var(--red); font-weight:bold}
     .fixloop { border:1px dashed var(--orange); padding:8px; margin:8px 0; }
@@ -156,6 +158,20 @@ function timingHtml(t, withTotal=false){
   if (t.approval_wait_ms) parts.push(`chờ duyệt ${dur(t.approval_wait_ms)}`);
   return `<div class="timing">${withTotal?'Thời gian làm việc ':''}<b>${dur(t.active_ms)}</b> · ${parts.join(' · ')}</div>`;
 }
+const rate = n => Number(n).toLocaleString('en-US', {maximumFractionDigits: 1});
+function speedHtml(s, label=''){
+  if (!s || s.tokens_per_second == null) return '';
+  const approx = s.estimated ? '~' : '';
+  const parts = [`<b>${approx}${rate(s.tokens_per_second)}</b> tokens/s`];
+  if (s.first_token_ms != null) parts.push(`token đầu ${dur(s.first_token_ms)}`);
+  if (s.generation_tokens_per_second != null) parts.push(`sinh ${approx}${rate(s.generation_tokens_per_second)} tokens/s`);
+  return `<div class="speed">${label}${parts.join(' · ')}${s.estimated?' <span class="est">(ước tính)</span>':''}</div>`;
+}
+function speedByModelHtml(byModel){
+  const entries = Object.entries(byModel || {}).filter(([, s]) => s.tokens_per_second != null);
+  if (entries.length < 2) return '';
+  return `<div class="speed">Tốc độ theo model: ${entries.map(([m, s]) => `${esc(m)} ${s.estimated?'~':''}${rate(s.tokens_per_second)} tokens/s`).join(' · ')}</div>`;
+}
 function slowestHtml(list){
   if (!list || !list.length) return '';
   return `<div class="timing">Chậm nhất:</div><ol class="slowest">${list.slice(0,5).map(c => `<li>${dur(c.duration_ms)} · ${esc(c.agent_id)} · ${c.kind==='model' ? `model lần ${Number(c.turn)+1}${c.attempts>1?` (${c.attempts} lần thử)`:''}` : `tool ${esc(c.tool)}${c.error?' (lỗi)':''}`}</li>`).join('')}</ol>`;
@@ -222,14 +238,14 @@ function byModelHtml(byModel){
   if (entries.length < 2) return '';
   return `<div class="tokens">Theo model: ${entries.map(([m, u]) => `${esc(m)} ${u.estimated?'~':''}${fmt(u.total_tokens)}`).join(' · ')}</div>`;
 }
-function agentHtml(a, statuses, sub=false, usage={}, activity={}, stuckAfter=0, times={}, fix=null){
+function agentHtml(a, statuses, sub=false, usage={}, activity={}, stuckAfter=0, times={}, fix=null, speeds={}){
   const st = statuses[a.id] || 'idle';
   const model = st !== 'skipped' && modelsCache[a.id] ? `<div class="muted model">${esc(modelsCache[a.id])}</div>` : '';
-  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${model}${verdictHtml(a.id, fix)}${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}${timingHtml(times[a.id])}</div>`;
+  return `<div class="agent ${sub?'sub':''} ${st==='skipped'?'skipped':''}"><b>${esc(a.name)}</b><span class="status ${esc(st)}">${esc(st)}</span><div class="muted">${esc(a.mission)}</div>${model}${verdictHtml(a.id, fix)}${activityHtml(activity[a.id], stuckAfter)}${tokensHtml(usage[a.id])}${speedHtml(speeds[a.id])}${timingHtml(times[a.id])}</div>`;
 }
-function renderTree(tree, statuses, usage={}, activity={}, stuckAfter=0, times={}, fix=null){
+function renderTree(tree, statuses, usage={}, activity={}, stuckAfter=0, times={}, fix=null, speeds={}){
   agentsCache = tree;
-  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage,activity,stuckAfter,times,fix) + p.subagents.map(s=>agentHtml(s,statuses,true,usage,activity,stuckAfter,times,fix)).join('')).join('');
+  document.getElementById('tree').innerHTML = tree.map(p => agentHtml(p,statuses,false,usage,activity,stuckAfter,times,fix,speeds) + p.subagents.map(s=>agentHtml(s,statuses,true,usage,activity,stuckAfter,times,fix,speeds)).join('')).join('');
 }
 async function createRun(){
   const task = document.getElementById('task').value;
@@ -297,7 +313,8 @@ async function poll(){
   const usage = run.token_usage || {agents:{}, total:null};
   modelsCache = run.models || {};
   const times = run.timing || {agents:{}, total:null, slowest:[]};
-  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}${run.parent_run_id?`<br><span class="muted">Chạy tiếp từ run ${esc(run.parent_run_id)}</span>`:run.prior?`<br><span class="muted">Có phân tích/kế hoạch có sẵn</span>`:''}` + tokensHtml(usage.total, true) + byModelHtml(usage.by_model) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
+  const speeds = run.token_speed || {agents:{}, by_model:{}, total:null};
+  document.getElementById('runInfo').innerHTML = `<b>${esc(run.id)}</b> · ${esc(run.status)}<br><span class="purple">${esc(run.workflow)}</span>${run.target?` · ${esc(run.target)}`:''}<br>${esc(run.task)}${run.parent_run_id?`<br><span class="muted">Chạy tiếp từ run ${esc(run.parent_run_id)}</span>`:run.prior?`<br><span class="muted">Có phân tích/kế hoạch có sẵn</span>`:''}` + tokensHtml(usage.total, true) + byModelHtml(usage.by_model) + speedHtml(speeds.total, 'Tốc độ ') + speedByModelHtml(speeds.by_model) + timingHtml(times.total, true) + slowestHtml(times.slowest) + (run.error?`<br><span style="color:var(--red)">${esc(run.error)}</span>`:'');
   // Redrawn only when it changes, so an opened failure report stays open.
   const fix = run.fix_loop;
   const fixKey = currentRunId + ':' + (fix ? `${(fix.attempts||[]).length}:${fix.failed}` : '');
@@ -312,7 +329,7 @@ async function poll(){
       : '';
   }
   const activity = run.activity || {};
-  renderTree(run.agents, run.agent_status || {}, usage.agents || {}, activity, run.stuck_after_seconds, times.agents || {}, run.fix_loop);
+  renderTree(run.agents, run.agent_status || {}, usage.agents || {}, activity, run.stuck_after_seconds, times.agents || {}, run.fix_loop, speeds.agents || {});
   const stuck = Object.entries(activity).filter(([,a])=>a.stuck).map(([id])=>id);
   if (stuck.length) document.getElementById('runInfo').innerHTML += `<br><span style="color:var(--red)">Có thể bị treo: ${esc(stuck.join(', '))}</span>`;
   const done = (run.checkpoints||[]).length;
@@ -339,7 +356,7 @@ async function poll(){
     <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');
   }
   document.getElementById('events').innerHTML = (run.events||[]).map(e=>`
-    <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.usage?tokensHtml(e.data.usage, true):''}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');
+    <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.usage?tokensHtml(e.data.usage, true):''}${e.data&&e.data.speed?speedHtml(e.data.speed):''}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');
   if (FINAL.includes(run.status)) { if (timer) { clearInterval(timer); timer = null; loadRuns(); } }
   else if (!timer) startPolling();
 }
