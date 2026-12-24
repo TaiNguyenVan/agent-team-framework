@@ -16,7 +16,6 @@ from .openapi import OPENAPI
 from .reports import report_filename, run_report
 from .sandbox import DockerSandbox
 from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
-from .workflows import workflow_list
 
 def _docs_dir() -> Path:
     """docs/ of this repository, or the copy installed with the package."""
@@ -138,7 +137,7 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                 elif path == "/api/mcp":
                     self._send_json({"servers": manager.mcp.status() if manager.mcp else []})
                 elif path == "/api/workflows":
-                    self._send_json({"workflows": workflow_list()})
+                    self._send_json({"workflows": manager.workflow_list()})
                 elif path == "/api/runs":
                     self._send_json({"runs": manager.list_runs()})
                 elif path == "/openapi.json":
@@ -166,7 +165,7 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                     self._send_json(run or {"error": "run not found"}, 200 if run else 404)
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/report", path):
                     run = manager.store.get_run(match.group(1))
-                    report = run_report(run) if run else None
+                    report = run_report(run, manager.workflows) if run else None
                     if report is None:
                         self._send_json(
                             {"error": "run not found" if not run else "run has no result yet"}, 404

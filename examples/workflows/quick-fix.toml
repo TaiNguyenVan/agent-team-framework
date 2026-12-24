@@ -1,0 +1,39 @@
+# A short bug fix: two quick looks at the same time, the fix, one test step
+# and a final check. A failed test or check sends the work back to the
+# Developer (AGENT_MAX_FIX_ATTEMPTS times at most). write_file and
+# run_command still wait for your approval on the dashboard.
+
+id = "quick-fix"
+name = "Quick fix"
+description = "Small bug fix: find the cause, fix it, add a regression test and check it."
+
+[fix_loop]
+fixer = "developer"
+gates = ["unit-test", "qa"]
+
+[[steps]]
+agent = "investigator"
+title = "Reproduce and find the cause"
+instructions = "Say how to reproduce the bug and point to the exact file and line of the most likely cause."
+group = "look"
+
+[[steps]]
+agent = "analyzer"
+title = "What else the fix could break"
+instructions = "List the callers and tests of the code around the bug."
+group = "look"
+
+[[steps]]
+agent = "developer"
+title = "Fix the cause"
+instructions = "Fix the root cause with the smallest change and report the files you changed."
+
+[[steps]]
+agent = "unit-test"
+title = "Regression test"
+instructions = "Add a test that fails before the fix and passes after it, and run it."
+
+[[steps]]
+agent = "qa"
+title = "Check and go/no-go"
+instructions = "Check that the cause is fixed and a regression test exists. Finish with GO or NO-GO."

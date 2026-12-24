@@ -163,6 +163,26 @@ In `analysis` and `brainstorming` an agent can ask you a question when something
 
 `code-review` needs a git `target` (such as `main...dev`) in a workspace that is the root of a git repository. Two runs that write never run at the same time on one workspace: the second waits (`queued`) until the first is done.
 
+### Your own workflows
+
+Declare workflows in a `.json` or `.toml` file (or a folder of them) and point `AGENT_WORKFLOWS` at it, or start with `agent-team serve --workflows PATH`. Each step names one of the 13 agents, a title, optional instructions and the tools it may use; steps with the same `group` run at the same time, and `fix_loop`, `ask_user`, `read_only` and `requires_target` work as in the built-in workflows:
+
+```json
+{
+  "id": "security-review",
+  "name": "Security review",
+  "read_only": true,
+  "steps": [
+    {"agent": "analyzer", "title": "Map entry points", "tools": ["list_files", "read_file", "search_text", "ask_user"]},
+    {"agent": "investigator", "title": "Find weaknesses", "group": "look"},
+    {"agent": "researcher", "title": "Check dependencies", "group": "look"},
+    {"agent": "qa", "title": "Findings and verdict"}
+  ]
+}
+```
+
+Custom workflows show on the dashboard and in `GET /api/workflows`, and run on the same engine, so approvals, the command policy and the read-only guard still apply: a file can only pick among the built-in agents and tools. `agent-team workflows PATH` checks a file and lists every workflow; a file with a problem stops the server from starting and lists each problem. See [examples/workflows](examples/workflows) and [docs/workflows.md](docs/workflows.md).
+
 ## Quality eval
 
 `agent-team eval` (or `python -m app.evals`) replays recorded model answers for a few sample tasks with criteria, and reports a score per label (model or prompt version), how often the test and QA steps wrote a `VERDICT:` line, tokens and fix attempts. `--record <label>` records a new label against the configured model. The committed recordings come from the mock provider. See [docs/evals.md](docs/evals.md).
@@ -207,6 +227,7 @@ The documentation is in Vietnamese:
 - [Configuration](docs/configuration.md) (every environment variable)
 - [Quality eval](docs/evals.md)
 - [MCP servers](docs/mcp.md)
+- [Custom workflows](docs/workflows.md)
 - [Security](docs/security.md)
 - [Roadmap](docs/roadmap.md)
 - [Changelog](CHANGELOG.md)

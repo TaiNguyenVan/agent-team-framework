@@ -110,11 +110,16 @@ Liệt kê các workflow mà một run có thể dùng.
       "result_agent": "qa",
       "read_only": true,
       "requires_target": true,
-      "parallel_groups": []
+      "parallel_groups": [],
+      "fix_loop": null,
+      "custom": false,
+      "source": null
     }
   ]
 }
 ```
+
+Workflow có sẵn đứng trước, rồi tới workflow tự tạo từ `AGENT_WORKFLOWS` (`"custom": true`, `"source"` là tên file khai báo nó). Xem [Workflow tự tạo](workflows.md).
 
 ## POST /api/runs
 
@@ -130,7 +135,7 @@ Request:
 
 Trường tùy chọn:
 
-- `workflow`: `feature` (mặc định), `bugfix`, `code-review`, `analysis` hoặc `brainstorming`.
+- `workflow`: `feature` (mặc định), `bugfix`, `code-review`, `analysis`, `brainstorming`, hoặc `id` của một workflow tự tạo.
 - `target`: git ref hoặc range, vd. `main...dev`, `HEAD~1..HEAD`. Bắt buộc với `code-review`; workspace phải là thư mục gốc của git repository.
 - `prior`: phân tích, kế hoạch hoặc ghi chú bạn đã có (tối đa 50.000 ký tự). Mọi agent đều thấy nó trong mục `# Prior analysis or plan`; trong `analysis` và `brainstorming`, các bước được dặn kiểm chứng từng nhận định (CONFIRMED, REFUTED, UNVERIFIED kèm file:line) rồi mới làm tiếp, và báo cáo có thêm mục Prior analysis check / Changes from the prior plan.
 - `continue_from`: id của một run đã có `result`. Kết quả đó thành phần việc có sẵn của run mới (đặt trước `prior` nếu có cả hai); run mới có `parent_run_id`.

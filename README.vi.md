@@ -231,6 +231,10 @@ Trong `analysis` và `brainstorming`, agent có thể hỏi lại bạn khi mộ
 
 Workflow `code-review` cần một `target` git (ví dụ `main...dev`); workspace phải là thư mục gốc của một repository git.
 
+### Workflow tự tạo
+
+Khai báo workflow trong file `.json` hoặc `.toml` (hoặc một thư mục chứa các file đó) rồi đặt `AGENT_WORKFLOWS` trỏ tới, hoặc chạy `agent-team serve --workflows PATH`. Mỗi bước chọn một trong 13 agent, tên bước, hướng dẫn riêng và tool được dùng; các bước liền nhau cùng `group` chạy cùng lúc; `fix_loop`, `ask_user`, `read_only`, `requires_target` dùng như workflow có sẵn. Workflow tự tạo hiện trên dashboard và chạy trên cùng engine, nên việc duyệt tool, command policy và chế độ chỉ đọc vẫn giữ nguyên: file chỉ chọn trong agent và tool đã có. `agent-team workflows PATH` kiểm tra file và liệt kê mọi workflow; file có lỗi thì server không khởi động và in từng lỗi. Xem [examples/workflows](examples/workflows) và [docs/workflows.md](docs/workflows.md).
+
 ## Chạy test
 
 ```bash
@@ -297,6 +301,7 @@ agent-team-framework/
 │   ├── cli.py              # Lệnh agent-team (serve, eval)
 │   ├── agents.py           # Định nghĩa team và quan hệ primary/subagent
 │   ├── workflows.py        # Workflow: feature, bugfix, code-review, analysis, brainstorming
+│   ├── custom_workflows.py # Workflow tự tạo từ file (AGENT_WORKFLOWS)
 │   ├── workflow.py         # Điều phối agent, vòng gọi tool, approval
 │   ├── config.py           # Đọc cấu hình từ biến môi trường
 │   ├── provider.py         # Mock provider + provider tương thích OpenAI
@@ -343,6 +348,7 @@ Chi tiết: [`docs/security.md`](docs/security.md)
 - [Cấu hình](docs/configuration.md)
 - [Eval chất lượng](docs/evals.md)
 - [Nối MCP server](docs/mcp.md)
+- [Workflow tự tạo](docs/workflows.md)
 - [Bảo mật](docs/security.md)
 - [Roadmap](docs/roadmap.md)
 

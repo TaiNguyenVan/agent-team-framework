@@ -29,9 +29,9 @@ from .tools import (
 from . import timing
 from . import usage as token_usage
 from .verdicts import FAIL, VERDICT_INSTRUCTION, parse_verdict
+from .custom_workflows import all_workflows
 from .workflows import (
     DEFAULT_WORKFLOW,
-    WORKFLOWS,
     WorkflowDefinition,
     WorkflowStep,
     effective_tools,
@@ -237,6 +237,10 @@ class WorkflowManager:
 
     def __init__(self, settings: Settings, docker_runner=None):
         self.settings = settings
+        # Built-in workflows, then the ones declared in AGENT_WORKFLOWS
+        # (app/custom_workflows.py). A bad file stops the start here, before
+        # anything else is opened (WorkflowFileError, a ValueError).
+        self.workflows: dict[str, WorkflowDefinition] = all_workflows(settings.workflows_path)
         # Runs docker commands (subprocess.run when None); tests pass a fake.
         self.docker_runner = docker_runner
         self.store = Store(settings.database)
@@ -282,6 +286,10 @@ class WorkflowManager:
                 settings.docker_config(), self._db_label, runner=docker_runner
             )
         self._mark_interrupted_runs()
+
+    def workflow_list(self) -> list[dict]:
+        """``GET /api/workflows``: built-in workflows first, then custom ones."""
+        return [workflow.public_dict() for workflow in self.workflows.values()]
 
     def close(self) -> None:
         """Stop MCP servers this process started."""
@@ -337,10 +345,10 @@ class WorkflowManager:
         task = task.strip()
         if not task:
             raise ValueError("task must not be empty")
-        definition = WORKFLOWS.get(workflow or DEFAULT_WORKFLOW)
+        definition = self.workflows.get(workflow or DEFAULT_WORKFLOW)
         if definition is None:
             raise ValueError(
-                f"unknown workflow {workflow!r}; expected one of: {', '.join(WORKFLOWS)}"
+                f"unknown workflow {workflow!r}; expected one of: {', '.join(self.workflows)}"
             )
         target = (target or "").strip() or None
         if definition.requires_target:
@@ -415,7 +423,7 @@ class WorkflowManager:
         Only an unbroken prefix of checkpoints that matches the workflow's
         steps is reused, so a changed workflow cannot mix up outputs.
         """
-        definition = WORKFLOWS.get(run.get("workflow") or DEFAULT_WORKFLOW)
+        definition = self.workflows.get(run.get("workflow") or DEFAULT_WORKFLOW)
         if definition is None:
             return None, 0, {}
         by_index = {cp["step_index"]: cp for cp in self.store.list_checkpoints(run["id"])}

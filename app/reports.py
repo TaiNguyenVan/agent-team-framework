@@ -7,8 +7,9 @@ a short header (workflow, task, run) so the file makes sense on its own.
 from __future__ import annotations
 
 import re
+from typing import Mapping
 
-from .workflows import WORKFLOWS
+from .workflows import WORKFLOWS, WorkflowDefinition
 
 
 def report_filename(run: dict) -> str:
@@ -17,12 +18,13 @@ def report_filename(run: dict) -> str:
     return f"{workflow}-{run_id}.md"
 
 
-def run_report(run: dict) -> str | None:
-    """Markdown for a run with a result, or None while it has none."""
+def run_report(run: dict, workflows: Mapping[str, WorkflowDefinition] | None = None) -> str | None:
+    """Markdown for a run with a result, or None while it has none.
+    ``workflows`` is the manager's (custom ones included); built-ins by default."""
     result = (run.get("result") or "").strip()
     if not result:
         return None
-    definition = WORKFLOWS.get(run.get("workflow") or "")
+    definition = (WORKFLOWS if workflows is None else workflows).get(run.get("workflow") or "")
     name = definition.name if definition else str(run.get("workflow") or "Run")
     lines = [
         f"# {name} report",

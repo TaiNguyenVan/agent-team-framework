@@ -62,6 +62,9 @@ class WorkflowDefinition:
     requires_target: bool = False
     # None: a failed test or QA step does not send the work back.
     fix_loop: FixLoop | None = None
+    # File name of a custom workflow (AGENT_WORKFLOWS, app/custom_workflows.py);
+    # None for the built-in ones below.
+    source: str | None = None
 
     @property
     def agent_ids(self) -> tuple[str, ...]:
@@ -105,6 +108,8 @@ class WorkflowDefinition:
                 {"fixer": self.fix_loop.fixer, "gates": list(self.fix_loop.gates)}
                 if self.fix_loop else None
             ),
+            "custom": self.source is not None,
+            "source": self.source,
         }
 
     def fixer_index(self) -> int | None:
