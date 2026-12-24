@@ -265,19 +265,51 @@ class OpenAICompatibleProvider:
 
         return ChatResult(
             content=message.get("content") or "",
+            # Tool calls are kept exactly as received, extra fields included
+            # (Gemini's extra_content.google.thought_signature must go back).
             tool_calls=message.get("tool_calls") or None,
             raw=raw,
             usage=usage_from_response(raw),
+            extra=_message_extra(message),
         )
 
 
+# Fields an OpenAI-compatible endpoint may put on an assistant message that
+# must be sent back unchanged with the next call. Gemini's OpenAI endpoint puts
+# its thought signature in extra_content.google.thought_signature, on tool
+# calls and sometimes on the message itself; an endpoint that sends none gets
+# none back.
+OPENAI_PASSTHROUGH_KEYS = ("extra_content",)
+
 # Keys of an OpenAI chat message; anything else on a message (another
-# provider's extra fields) is not sent.
-_OPENAI_MESSAGE_KEYS = frozenset({"role", "content", "name", "tool_calls", "tool_call_id"})
+# provider's extra fields, such as Claude's raw content blocks) is not sent.
+_OPENAI_MESSAGE_KEYS = frozenset(
+    {"role", "content", "name", "tool_calls", "tool_call_id", *OPENAI_PASSTHROUGH_KEYS}
+)
 
 
 def _openai_message(message: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in message.items() if k in _OPENAI_MESSAGE_KEYS}
+
+
+def _message_extra(message: dict[str, Any]) -> dict[str, Any] | None:
+    """The passthrough fields of an assistant message, for ChatResult.extra."""
+    extra = {k: message[k] for k in OPENAI_PASSTHROUGH_KEYS if message.get(k) is not None}
+    return extra or None
+
+
+def _merge_field(target: dict[str, Any], key: str, value: Any) -> None:
+    """Add a streamed field to an assembled one: objects are merged key by
+    key, anything else replaces what came before (a signature arrives whole)."""
+    current = target.get(key)
+    if isinstance(current, dict) and isinstance(value, dict):
+        for inner_key, inner_value in value.items():
+            _merge_field(current, inner_key, inner_value)
+    elif isinstance(value, dict):
+        target[key] = {}
+        _merge_field(target, key, value)
+    else:
+        target[key] = value
 
 
 def _sse_events(lines):
@@ -305,6 +337,7 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
     """Assemble a streamed chat completion into one ChatResult."""
     content: list[str] = []
     calls: dict[int, dict[str, Any]] = {}
+    message_extra: dict[str, Any] = {}
     usage = None
     finish_reason = None
     done = False
@@ -326,6 +359,9 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
         received = 0
         for choice in (chunk.get("choices") or []) if isinstance(chunk, dict) else []:
             delta = choice.get("delta") or {}
+            for key in OPENAI_PASSTHROUGH_KEYS:
+                if delta.get(key) is not None:
+                    _merge_field(message_extra, key, delta[key])
             text = delta.get("content") or ""
             if text:
                 content.append(text)
@@ -349,6 +385,11 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
                 if function.get("arguments"):
                     slot["function"]["arguments"] += function["arguments"]
                     received += len(function["arguments"])
+                # Anything else on the call (Gemini's extra_content with its
+                # thought signature) is kept as received, to be sent back.
+                for key, value in part.items():
+                    if key not in ("index", "id", "function") and value is not None:
+                        _merge_field(slot, key, value)
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
         if on_activity:
@@ -366,6 +407,7 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
     message = {"role": "assistant", "content": "".join(content)}
     if tool_calls:
         message["tool_calls"] = tool_calls
+    message.update(message_extra)
     raw = {
         "choices": [{"message": message, "finish_reason": finish_reason}],
         "streamed": True,
@@ -375,6 +417,7 @@ def _read_stream(response, on_activity: ActivityCallback | None) -> ChatResult:
         tool_calls=tool_calls or None,
         raw=raw,
         usage=usage,
+        extra=dict(message_extra) or None,
     )
 
 

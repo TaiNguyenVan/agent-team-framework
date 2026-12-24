@@ -133,6 +133,8 @@ Lưu ý về `AI_BASE_URL`:
 - Nếu gặp lỗi 404 với `https://HOST:PORT`, thử thêm `/v1`.
 - Dùng `https://` khi endpoint hỗ trợ, vì key và prompt (gồm code trong workspace) đi qua mạng.
 
+Dùng **Google Gemini** qua endpoint tương thích OpenAI của Google: đặt `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai` (không thêm `/v1`), `AI_API_KEY` là API key Gemini, `AI_MODEL` là id model Gemini. Gemini trả về chữ ký suy nghĩ (thought signature) trong mỗi tool call (`extra_content.google.thought_signature`) và từ chối lần gọi sau bằng HTTP 400 ("missing a thought_signature") nếu chữ ký không được gửi lại. Provider giữ nguyên các trường này như khi nhận (có stream hay không, kể cả khi Resume) và gửi lại cho Gemini.
+
 ## Mỗi vai trò một model
 
 Mặc định mọi agent dùng cùng một model. `AGENT_MODELS` cho từng agent một model và provider riêng, ví dụ model rẻ cho PO và Scrum Master, model mạnh cho Developer:

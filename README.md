@@ -109,6 +109,8 @@ python3 main.py
 
 The base URL usually ends in `/v1`; the provider adds `/chat/completions` (a pasted `.../v1/chat/completions` is trimmed). Use `https://` where you can: the key and the prompts, including workspace code, go over the network.
 
+**Google Gemini** works through its OpenAI-compatible endpoint: set `AI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai` (no `/v1`), `AI_API_KEY` to a Gemini API key and `AI_MODEL` to a Gemini model id. Gemini returns a thought signature with each tool call (`extra_content.google.thought_signature`) and refuses the next call with HTTP 400 ("missing a thought_signature") if it is not sent back; the provider keeps these fields exactly as received, streamed or not and across a resume, and sends them back.
+
 ### Claude (Anthropic)
 
 ```bash

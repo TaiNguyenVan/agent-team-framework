@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Google Gemini through its OpenAI-compatible endpoint: tool use no longer fails with HTTP 400 "missing a thought_signature". The OpenAI provider keeps `extra_content` (Gemini's thought signature) on tool calls and messages exactly as received, streamed or not, journals it for resume and sends it back.
 - `eval --record` now uses `AGENT_MODELS`: agents routed to another model are recorded with that model, not the default one.
 - `AGENT_MCP_CONFIG`, eval case files and recordings saved with a UTF-8 byte order mark (as Windows PowerShell 5.1 writes them) load; a UTF-16 file gets a clear error.
 

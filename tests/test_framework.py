@@ -5120,3 +5120,191 @@ class CustomWorkflowRunTests(CrashTestCase):
                 server.server_close()
         from app.dashboard import DASHBOARD_HTML
         self.assertIn("w.custom", DASHBOARD_HTML)
+
+
+GEMINI_SIG = {"google": {"thought_signature": "CvcQAdHtim/pKv/c0ClPFkYA=="}}
+
+
+class GeminiFakeEndpoint:
+    """Gemini's OpenAI-compatible endpoint, as far as thought signatures go.
+
+    The analyzer's first answer is a list_files call carrying
+    extra_content.google.thought_signature. Like Gemini, a later request whose
+    history has that call without its signature gets HTTP 400.
+    """
+
+    def __init__(self, stream=True):
+        self.stream = stream
+        self.payloads = []
+
+    def __call__(self, request, timeout):
+        payload = json.loads(request.data)
+        self.payloads.append(payload)
+        history = [m for m in payload["messages"] if m.get("role") == "assistant"]
+        for message in history:
+            for call in message.get("tool_calls") or []:
+                if call.get("extra_content") != GEMINI_SIG:
+                    raise http_error(400, body=json.dumps([{"error": {
+                        "code": 400, "status": "INVALID_ARGUMENT",
+                        "message": "Function call is missing a thought_signature in functionCall parts.",
+                    }}]).encode())
+        if not history:
+            call = {"extra_content": GEMINI_SIG, "function": {"arguments": "{}", "name": "list_files"},
+                    "id": "function-call-1", "type": "function"}
+            if not self.stream:
+                body = {"choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "tool_calls": [call]}}]}
+                return FakeHTTPResponse(json.dumps(body).encode())
+            lines = sse({"choices": [{"delta": {"role": "assistant", "tool_calls": [call]}, "index": 0}]},
+                        {"choices": [{"delta": {}, "finish_reason": "tool_calls", "index": 0}]})
+            return FakeHTTPResponse(content_type="text/event-stream", lines=lines)
+        text = "## Analysis\n\nDone."
+        if not self.stream:
+            body = {"choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+            return FakeHTTPResponse(json.dumps(body).encode())
+        lines = sse({"choices": [{"delta": {"role": "assistant", "content": text,
+                                           "extra_content": GEMINI_SIG}, "index": 0}]},
+                    {"choices": [{"delta": {}, "finish_reason": "stop", "index": 0}]})
+        return FakeHTTPResponse(content_type="text/event-stream", lines=lines)
+
+
+class AnalyzerOnGemini:
+    """Mock team whose analyzer talks to the (fake) Gemini endpoint.
+
+    ``crash_on_call`` makes that analyzer call (counted from 1) crash once.
+    """
+
+    def __init__(self, stream=True, crash_on_call=None):
+        from app.provider import MockProvider, OpenAICompatibleProvider
+
+        self.mock = MockProvider()
+        self.gemini = OpenAICompatibleProvider(Settings(
+            mock=False, base_url="https://gemini.invalid/v1beta/openai", api_key="k", stream=stream,
+        ))
+        self.analyzer_calls = 0
+        self.crash_on_call = crash_on_call
+
+    def chat(self, messages, tools=None, on_activity=None):
+        if agent_of(messages) != "analyzer":
+            return self.mock.chat(messages, tools, on_activity)
+        self.analyzer_calls += 1
+        if self.analyzer_calls == self.crash_on_call:
+            self.crash_on_call = None
+            raise SimulatedCrash()
+        return self.gemini.chat(messages, tools, on_activity)
+
+
+class GeminiThoughtSignatureTests(CrashTestCase):
+    """Gemini's thought signatures survive streaming, history and resume."""
+
+    def _provider(self, stream=True):
+        from app.provider import OpenAICompatibleProvider
+
+        return OpenAICompatibleProvider(Settings(
+            mock=False, base_url="http://127.0.0.1:1/v1", api_key="k", stream=stream,
+        ))
+
+    def test_streamed_signature_is_kept_on_split_and_parallel_calls(self):
+        lines = sse(
+            {"choices": [{"delta": {"role": "assistant", "content": "Looking",
+                                    "extra_content": GEMINI_SIG}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "fc-1", "type": "function", "extra_content": GEMINI_SIG,
+                 "function": {"name": "read_file", "arguments": "{\"path\": "}},
+            ]}}]},
+            {"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": "\"a.txt\"}"}},
+            ]}}]},
+            # A parallel call without an index and without a signature, as
+            # Gemini sends it: only the first call of a step is signed.
+            {"choices": [{"delta": {"tool_calls": [
+                {"id": "fc-2", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
+            ]}, "finish_reason": "tool_calls"}]},
+        )
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeHTTPResponse(content_type="text/event-stream", lines=lines)):
+            result = self._provider().chat([{"role": "user", "content": "hi"}])
+        self.assertEqual(result.content, "Looking")
+        self.assertEqual(result.tool_calls, [
+            {"id": "fc-1", "type": "function", "extra_content": GEMINI_SIG,
+             "function": {"name": "read_file", "arguments": "{\"path\": \"a.txt\"}"}},
+            {"id": "fc-2", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
+        ])
+        self.assertEqual(result.extra, {"extra_content": GEMINI_SIG})
+        self.assertEqual(result.raw["choices"][0]["message"]["extra_content"], GEMINI_SIG)
+
+    def test_non_streamed_signature_is_kept_and_sent_back_unchanged(self):
+        call = {"id": "fc-1", "type": "function", "extra_content": GEMINI_SIG,
+                "function": {"name": "list_files", "arguments": "{}"}}
+        body = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [call],
+                                         "extra_content": GEMINI_SIG}}]}
+        payloads = []
+
+        def fake_urlopen(request, timeout):
+            payloads.append(json.loads(request.data))
+            return FakeHTTPResponse(json.dumps(body).encode())
+
+        provider = self._provider(stream=False)
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            result = provider.chat([{"role": "user", "content": "hi"}])
+            self.assertEqual(result.tool_calls, [call])
+            self.assertEqual(result.extra, {"extra_content": GEMINI_SIG})
+            assistant = {**result.extra, "role": "assistant", "content": "",
+                         "tool_calls": result.tool_calls, "anthropic_content": [{"type": "text"}]}
+            provider.chat([{"role": "user", "content": "hi"}, assistant,
+                           {"role": "tool", "tool_call_id": "fc-1", "content": "a.txt"}])
+        sent = payloads[1]["messages"][1]
+        self.assertEqual(sent, {"role": "assistant", "content": "", "tool_calls": [call],
+                                "extra_content": GEMINI_SIG})
+
+    def test_endpoint_without_extra_fields_gets_none_back(self):
+        body = {"choices": [{"message": {"role": "assistant", "content": "plain"}}]}
+        with mock.patch("urllib.request.urlopen", return_value=FakeHTTPResponse(json.dumps(body).encode())):
+            result = self._provider(stream=False).chat([{"role": "user", "content": "hi"}])
+        self.assertIsNone(result.extra)
+        lines = sse({"choices": [{"delta": {"content": "plain"}, "finish_reason": "stop"}]})
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeHTTPResponse(content_type="text/event-stream", lines=lines)):
+            result = self._provider().chat([{"role": "user", "content": "hi"}])
+        self.assertIsNone(result.extra)
+        self.assertNotIn("extra_content", result.raw["choices"][0]["message"])
+
+    def _assert_signed_history(self, endpoint):
+        later = [p for p in endpoint.payloads
+                 if any(m.get("role") == "assistant" for m in p["messages"])]
+        self.assertTrue(later)
+        for payload in later:
+            assistant = next(m for m in payload["messages"] if m.get("role") == "assistant")
+            self.assertEqual(assistant["tool_calls"][0]["extra_content"], GEMINI_SIG)
+
+    def test_tool_loop_works_on_gemini_streamed_and_not(self):
+        for stream in (True, False):
+            with self.subTest(stream=stream), tempfile.TemporaryDirectory() as tmp:
+                endpoint = GeminiFakeEndpoint(stream=stream)
+                manager = WorkflowManager(self._settings(Path(tmp), snapshots=False))
+                manager.provider = AnalyzerOnGemini(stream=stream)
+                with mock.patch("urllib.request.urlopen", side_effect=endpoint):
+                    run = manager.create_run("Fix it", "bugfix")
+                    detail = wait_for_run(manager, run["id"])
+                self.assertEqual(detail["status"], "completed", detail.get("error"))
+                self.assertEqual(len(endpoint.payloads), 2)
+                self._assert_signed_history(endpoint)
+
+    def test_resume_sends_the_journaled_signature_back(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), snapshots=False)
+            endpoint = GeminiFakeEndpoint()
+            with mock.patch("urllib.request.urlopen", side_effect=endpoint):
+                run_id = self._run_until_crash(settings, AnalyzerOnGemini(crash_on_call=2))
+                journal = [e for e in Store(settings.database).list_journal(run_id)
+                           if e["kind"] == "model_result"]
+                self.assertEqual(journal[0]["data"]["tool_calls"][0]["extra_content"], GEMINI_SIG)
+                provider = AnalyzerOnGemini()
+                manager = self._restart(settings, provider)
+                manager.resume_run(run_id)
+                detail = wait_for_run(manager, run_id)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            # The first answer came from the journal; only the second was asked.
+            self.assertEqual(provider.analyzer_calls, 1)
+            self.assertEqual(len(endpoint.payloads), 2)
+            self._assert_signed_history(endpoint)
