@@ -162,6 +162,20 @@ $env:AGENT_WORKSPACE = "workspace-demo"
 python main.py
 ```
 
+## Google Gemini
+
+Gemini có endpoint tương thích OpenAI, nên dùng provider `openai`:
+
+```powershell
+$env:AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+$env:AI_MODEL = "ID_MODEL_GEMINI"
+$secureKey = Read-Host "Gemini API key" -AsSecureString
+$env:AI_API_KEY = [System.Net.NetworkCredential]::new("", $secureKey).Password
+python main.py
+```
+
+Base URL này không kết thúc bằng `/v1`; provider vẫn thêm `/chat/completions`. Model Gemini có suy nghĩ trả về chữ ký (thought signature) trong `extra_content.google.thought_signature` của tool call, đôi khi cả trên message. Gemini bắt buộc gửi lại chữ ký này nguyên vẹn trong lịch sử, nếu không sẽ trả HTTP 400 "Function call is missing a thought_signature". `OpenAICompatibleProvider` giữ `extra_content` trên tool call và message đúng như khi nhận (stream hoặc không), step journal lưu lại để Resume, và lần gọi sau gửi trả nguyên văn. Endpoint không gửi trường này thì cũng không nhận lại.
+
 ## Chọn workspace
 
 Giai đoạn đầu nên dùng `workspace-demo` hoặc một repo test.
