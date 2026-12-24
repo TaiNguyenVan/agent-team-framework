@@ -37,6 +37,20 @@ DASHBOARD_HTML = r'''<!doctype html>
     .failed,.interrupted{color:var(--red)} .cancelled{color:var(--muted)} .completed{color:#8fb8dd}
     .approval { border:1px dashed var(--orange); padding:10px; margin:10px 0; white-space:pre-wrap; word-break:break-word; }
     .approval pre { margin:6px 0; padding:6px; background:#070a0d; border:1px solid #1d2731; white-space:pre-wrap; word-break:break-word; max-height:420px; overflow:auto; }
+    /* Pending approvals stay in reach wherever the page is scrolled. */
+    .dock { position:fixed; right:16px; bottom:16px; z-index:20; width:min(460px, calc(100vw - 32px)); max-height:45vh; overflow:auto; background:#140f0a; border:1px solid var(--orange); border-radius:6px; padding:10px; box-shadow:0 8px 28px rgba(0,0,0,.65); }
+    .dock[hidden], .modal[hidden] { display:none; }
+    .dockitem { display:flex; gap:6px; align-items:center; margin:8px 0 0; }
+    .dockitem .what { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .dockitem button { padding:5px 8px; }
+    /* Large view of one approval, for long diffs. */
+    .modal { position:fixed; inset:0; z-index:30; background:rgba(0,0,0,.72); display:flex; align-items:center; justify-content:center; }
+    .modalbox { width:96vw; height:92vh; display:flex; flex-direction:column; background:var(--panel); border:1px solid var(--orange); border-radius:6px; }
+    .modalhead, .modalfoot { display:flex; gap:8px; align-items:center; padding:10px 12px; }
+    .modalhead { border-bottom:1px solid var(--border); } .modalfoot { border-top:1px solid var(--border); }
+    .approval.modalbody { outline:none; flex:1; overflow:auto; margin:0; border:none; padding:12px; font-size:13px; }
+    .approval.modalbody pre { max-height:none; }
+    .modalbody.nowrap pre { white-space:pre; word-break:normal; overflow-x:auto; }
     .diff .add { color:var(--green); } .diff .del { color:var(--red); } .diff .hunk { color:var(--purple); } .diff .meta { color:var(--muted); }
     .timing { color:#8fb8dd; font-size:12px; margin-top:4px; }
     .speed { color:#d6b36a; font-size:12px; margin-top:4px; }
@@ -90,12 +104,25 @@ DASHBOARD_HTML = r'''<!doctype html>
     <div id="events" class="muted">Events sẽ hiện tại đây.</div>
   </section>
 </main>
+<div id="dock" class="dock" hidden></div>
+<div id="modal" class="modal" hidden onclick="if(event.target===this)closeApproval()">
+  <div class="modalbox" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modalhead"><b id="modalTitle" class="orange" style="flex:1">approval required</b>
+      <label style="margin:0;display:flex;gap:4px;align-items:center"><input type="checkbox" id="modalWrap" style="width:auto;margin:0" checked onchange="document.getElementById('modalBody').classList.toggle('nowrap', !this.checked)"> Xuống dòng</label>
+      <button onclick="closeApproval()" title="Đóng (Esc)">✕</button></div>
+    <div id="modalBody" class="approval modalbody" tabindex="-1"></div>
+    <div class="modalfoot"><button class="primary" id="modalApprove">Approve</button>
+      <button id="modalReject">Reject</button><span class="muted" style="margin-left:auto">Esc để đóng</span></div>
+  </div>
+</div>
 <script>
 let currentRunId = null;
 let shownApprovals = null;
 let shownFixLoop = null;
 let shownReport = null;
 let continueFrom = null;
+let pendingApprovals = [];
+let openApprovalId = null;
 let timer = null;
 const FINAL = ['completed','failed','cancelled','interrupted'];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -128,6 +155,7 @@ async function deleteRun(id){
     clearInterval(timer); timer = null;
     document.getElementById('runInfo').textContent = 'Chưa có run.';
     for (const box of ['fixLoop','resumeBox','approvals','report']) document.getElementById(box).innerHTML = '';
+    pendingApprovals = []; renderDock(); closeApproval();
     document.getElementById('events').textContent = 'Events sẽ hiện tại đây.';
     renderTree((await api('/api/agents')).agents, {});
   }
@@ -214,6 +242,49 @@ function approvalBody(a){
     + cut
     + `<details><summary>Toàn bộ nội dung mới (${fmt(content.length)} ký tự)</summary><pre>${esc(content)}</pre></details>`;
 }
+function approvalLabel(a){
+  const p = a.payload || {};
+  if (a.action === 'ask_user') return `${esc(a.agent_id)} hỏi: ${esc(p.question)}`;
+  if (a.action === 'write_file') {
+    const d = p.diff || {};
+    const counts = d.unchanged ? ' · không đổi' : (d.added != null ? ` <span class="green">+${fmt(d.added)}</span> <span style="color:var(--red)">−${fmt(d.removed)}</span>` : '');
+    return `${esc(a.agent_id)} → write_file <b>${esc(p.path)}</b>${counts}`;
+  }
+  if (a.action === 'run_command') return `${esc(a.agent_id)} → run_command <b>${esc(p.command)}</b>`;
+  if (p.mcp_server) return `${esc(a.agent_id)} → ${esc(p.mcp_server)}/${esc(p.mcp_tool)}`;
+  return `${esc(a.agent_id)} → ${esc(a.action)}`;
+}
+function renderDock(){
+  const dock = document.getElementById('dock');
+  dock.hidden = !pendingApprovals.length;
+  dock.innerHTML = `<b class="orange">${pendingApprovals.length} việc chờ bạn duyệt</b>` + pendingApprovals.map(a => a.action === 'ask_user'
+    ? `<div class="dockitem"><span class="what" title="${esc((a.payload||{}).question)}">${approvalLabel(a)}</span><button class="primary" onclick="showQuestion('${a.id}')">Trả lời</button></div>`
+    : `<div class="dockitem"><span class="what">${approvalLabel(a)}</span><button onclick="openApproval('${a.id}')" title="Xem lớn">⤢ Xem</button><button class="primary" onclick="decide('${a.id}','approved')">Approve</button><button onclick="decide('${a.id}','rejected')">Reject</button></div>`).join('');
+}
+function showQuestion(id){
+  const box = document.getElementById(`answer-${id}`);
+  if (box) { box.scrollIntoView({behavior:'smooth', block:'center'}); box.focus({preventScroll:true}); }
+}
+function openApproval(id){
+  const a = pendingApprovals.find(x => x.id === id);
+  if (!a) return;
+  openApprovalId = id;
+  document.getElementById('modalTitle').innerHTML = `approval required · ${approvalLabel(a)}`;
+  const note = a.payload && a.payload.resume_note ? `<span style="color:var(--red)">${esc(a.payload.resume_note)}</span>\n` : '';
+  document.getElementById('modalBody').innerHTML = note + approvalBody(a);
+  document.getElementById('modalBody').classList.toggle('nowrap', !document.getElementById('modalWrap').checked);
+  document.getElementById('modalApprove').onclick = () => decide(id, 'approved');
+  document.getElementById('modalReject').onclick = () => decide(id, 'rejected');
+  document.getElementById('modal').hidden = false;
+  document.getElementById('modalBody').scrollTop = 0;
+  // Focus the content, not Approve, so Enter or Space cannot approve by accident.
+  document.getElementById('modalBody').focus();
+}
+function closeApproval(){
+  openApprovalId = null;
+  document.getElementById('modal').hidden = true;
+}
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && openApprovalId) closeApproval(); });
 function activityHtml(act, stuckAfter){
   if (!act) return '';
   let what;
@@ -306,6 +377,7 @@ async function cancelRun(){
   await poll();
 }
 async function decide(approvalId, decision){
+  if (approvalId === openApprovalId) closeApproval();
   await api(`/api/runs/${currentRunId}/approve`, {method:'POST', body:JSON.stringify({approval_id:approvalId, decision})});
   await poll();
 }
@@ -371,7 +443,12 @@ async function poll(){
   document.getElementById('approvals').innerHTML = pending.map(a=> a.action === 'ask_user' ? questionHtml(a) : `
     <div class="approval"><span class="orange">approval required</span>\n${a.payload&&a.payload.resume_note?`<span style="color:var(--red)">${esc(a.payload.resume_note)}</span>\n`:''}${approvalBody(a)}
     <p><button class="primary" onclick="decide('${a.id}','approved')">Approve</button>
-    <button onclick="decide('${a.id}','rejected')">Reject</button></p></div>`).join('');
+    <button onclick="decide('${a.id}','rejected')">Reject</button>
+    <button onclick="openApproval('${a.id}')">⤢ Xem lớn</button></p></div>`).join('');
+  pendingApprovals = pending;
+  renderDock();
+  // Decided elsewhere, expired or the run ended: the large view goes too.
+  if (openApprovalId && !pending.some(a => a.id === openApprovalId)) closeApproval();
   }
   document.getElementById('events').innerHTML = (run.events||[]).map(e=>`
     <div class="event"><span class="muted">${esc(e.created_at)}</span> <span class="green">${esc(e.type)}</span> ${e.agent_id?esc(e.agent_id):''}\n${esc(e.message)}${e.data&&e.data.usage?tokensHtml(e.data.usage, true):''}${e.data&&e.data.speed?speedHtml(e.data.speed):''}${e.data&&e.data.output?`\n${esc(e.data.output)}`:''}</div>`).join('');

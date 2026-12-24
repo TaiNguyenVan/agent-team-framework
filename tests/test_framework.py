@@ -2589,6 +2589,17 @@ class WriteDiffTests(unittest.TestCase):
         self.assertIn('class="diff"', DASHBOARD_HTML)
         self.assertIn("Toàn bộ nội dung mới", DASHBOARD_HTML)
 
+    def test_dashboard_keeps_pending_approvals_in_reach(self):
+        from app.dashboard import DASHBOARD_HTML
+
+        # A fixed dock with the decision buttons, and a large view for long diffs.
+        self.assertIn('id="dock" class="dock"', DASHBOARD_HTML)
+        self.assertIn(".dock { position:fixed;", DASHBOARD_HTML)
+        self.assertIn("function renderDock()", DASHBOARD_HTML)
+        self.assertIn('id="modal" class="modal"', DASHBOARD_HTML)
+        self.assertIn("openApproval('${a.id}')", DASHBOARD_HTML)
+        self.assertIn(".approval.modalbody pre { max-height:none; }", DASHBOARD_HTML)
+
 
 class TimingSummaryTests(unittest.TestCase):
     def test_summary_adds_up_and_lists_slowest_first(self):

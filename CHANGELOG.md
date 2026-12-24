@@ -13,6 +13,7 @@
 - Tokens per second on the dashboard: per agent, per model and for the run, with time to first token and generation speed for streamed calls; marked as estimated when the endpoint reports no token counts. `GET /api/runs/{id}` returns `token_speed`.
 - Start a run from earlier work: `prior` (an analysis or plan you paste) or `continue_from` (a finished run's result). The analysis and brainstorming steps check each claim (CONFIRMED, REFUTED, UNVERIFIED) before building on it.
 - Delete old runs: a ✕ button beside each stopped run in the dashboard's run list, or `POST /api/runs/{id}/delete`. It removes the run's events, approvals, checkpoints, journal and workspace snapshot ref; a run still in progress is refused (HTTP 409).
+- Approvals stay in reach: while a run waits, a box in the bottom-right corner lists each pending approval with Approve and Reject, wherever the page is scrolled. "⤢ Xem" opens one approval in a near full-screen view with the whole diff (line wrapping can be turned off) and its own Approve/Reject; Esc closes it.
 
 ### Fixed
 
