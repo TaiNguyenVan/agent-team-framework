@@ -78,6 +78,6 @@ Còn lại:
 - Audit log đầy đủ.
 - Khôi phục run sau restart. (Đã có: run dở chuyển sang `interrupted`, Resume chạy tiếp từ giữa bước dở nhờ nhật ký bước, snapshot workspace bằng git, tùy chọn tự Resume.)
 - Quản lý session/project/profile.
-- Báo cáo token, thời gian, chi phí và chất lượng. (Token và thời gian từng lần gọi model/tool đã có trên dashboard. Eval chất lượng trên câu trả lời đã ghi lại đã có: `python -m app.evals`, xem [evals.md](evals.md).)
+- Báo cáo token, thời gian, chi phí và chất lượng. (Token, thời gian và tokens/s từng lần gọi model/tool đã có trên dashboard. Eval chất lượng trên câu trả lời đã ghi lại đã có: `python -m app.evals`, xem [evals.md](evals.md).)
 - Bộ test tích hợp với provider giả lập tool calling.
 - Đóng gói Windows dễ chạy, ví dụ script khởi động hoặc executable.

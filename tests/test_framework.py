@@ -2561,6 +2561,172 @@ class TimingSummaryTests(unittest.TestCase):
         self.assertEqual(len(timing.summarize(events, limit=2)["slowest"]), 2)
 
 
+class TokenSpeedTests(unittest.TestCase):
+    def test_one_call(self):
+        from app import speed
+
+        call = speed.call_speed({
+            "duration_ms": 9000, "retry_wait_ms": 5000, "attempt_ms": 2000,
+            "first_data_ms": 500, "streaming": True,
+            "usage": {"input_tokens": 900, "output_tokens": 200, "estimated": False},
+        })
+        # Retry waits and failed attempts are left out: 200 tokens in 2 s.
+        self.assertEqual(call["call_ms"], 2000)
+        self.assertEqual(call["tokens_per_second"], 100.0)
+        self.assertEqual(call["first_token_ms"], 500)
+        # The answer itself: 200 tokens in the 1.5 s after the first token.
+        self.assertEqual(call["generation_tokens_per_second"], 133.3)
+        self.assertFalse(call["estimated"])
+
+    def test_older_events_and_calls_without_streaming(self):
+        from app import speed
+
+        # Written before attempt_ms existed: the retry wait is still left out.
+        old = speed.call_speed({"duration_ms": 3000, "retry_wait_ms": 1000, "first_data_ms": 400,
+                                "streaming": True, "usage": {"output_tokens": 50, "estimated": True}})
+        self.assertEqual((old["call_ms"], old["tokens_per_second"]), (2000, 25.0))
+        self.assertTrue(old["estimated"])
+        # Without streaming the first data is the whole answer, not a first token.
+        whole = speed.call_speed({"attempt_ms": 1000, "first_data_ms": 990, "streaming": False,
+                                  "usage": {"output_tokens": 10}})
+        self.assertIsNone(whole["first_token_ms"])
+        self.assertIsNone(whole["generation_tokens_per_second"])
+        self.assertEqual(whole["tokens_per_second"], 10.0)
+        # Too short to measure (a mock call), and a call with no data at all.
+        self.assertIsNone(speed.call_speed({"attempt_ms": 3, "usage": {"output_tokens": 40}})["tokens_per_second"])
+        self.assertIsNone(speed.call_speed({})["tokens_per_second"])
+
+    def test_summary_per_agent_model_and_run(self):
+        from app import speed
+
+        def call(agent, model, out, ms, first=None, estimated=False):
+            return {"type": "MODEL_CALL_FINISHED", "agent_id": agent, "data": {
+                "attempt_ms": ms, "duration_ms": ms, "first_data_ms": first,
+                "streaming": first is not None, "model": model,
+                "usage": {"output_tokens": out, "estimated": estimated}}}
+
+        events = [
+            call("po", "openai:fast", 100, 1000, first=200),
+            call("po", "openai:fast", 300, 2000, first=1000),
+            call("developer", "anthropic:big", 90, 3000, estimated=True),
+            call("qa", "openai:fast", 5, 10),
+            {"type": "TOOL_CALL_FINISHED", "agent_id": "po", "data": {"duration_ms": 50}},
+            {"type": "MODEL_CALL_FINISHED", "agent_id": None, "data": {"attempt_ms": 100}},
+        ]
+        summary = speed.summarize(events)
+        po = summary["agents"]["po"]
+        # Summed tokens over summed time, not an average of the two rates.
+        self.assertEqual((po["output_tokens"], po["model_ms"], po["model_calls"]), (400, 3000, 2))
+        self.assertEqual(po["tokens_per_second"], 133.3)
+        self.assertEqual((po["streamed_calls"], po["first_token_ms"]), (2, 600))
+        self.assertEqual(po["generation_tokens_per_second"], 222.2)  # 400 tokens in 1.8 s
+        self.assertFalse(po["estimated"])
+        self.assertNotIn("_first_ms", po)
+        dev = summary["agents"]["developer"]
+        self.assertEqual(dev["tokens_per_second"], 30.0)
+        self.assertIsNone(dev["first_token_ms"])
+        self.assertTrue(dev["estimated"])
+        self.assertIsNone(summary["agents"]["qa"]["tokens_per_second"])
+        fast = summary["by_model"]["openai:fast"]
+        self.assertEqual((fast["output_tokens"], fast["model_ms"]), (405, 3010))
+        self.assertEqual(set(summary["by_model"]), {"openai:fast", "anthropic:big"})
+        total = summary["total"]
+        self.assertEqual((total["output_tokens"], total["model_ms"], total["model_calls"]), (495, 6010, 4))
+        self.assertEqual(total["tokens_per_second"], 82.4)
+        self.assertTrue(total["estimated"])
+        self.assertIsNone(speed.summarize([])["total"]["tokens_per_second"])
+
+    def test_dashboard_shows_tokens_per_second(self):
+        from app.dashboard import DASHBOARD_HTML
+
+        self.assertIn("speedHtml(speeds[a.id])", DASHBOARD_HTML)
+        self.assertIn("speedHtml(speeds.total", DASHBOARD_HTML)
+        self.assertIn("speedByModelHtml(speeds.by_model)", DASHBOARD_HTML)
+        self.assertIn("tokens/s", DASHBOARD_HTML)
+        self.assertIn("token đầu", DASHBOARD_HTML)
+
+
+class StreamingWithUsage:
+    """Mock team that streams slowly and reports usage; one call fails first."""
+
+    def __init__(self, fail_first=True):
+        from app.provider import MockProvider
+
+        self.mock = MockProvider()
+        self.fail_first = fail_first
+
+    def chat(self, messages, tools=None, on_activity=None):
+        import dataclasses
+        from app.provider import ProviderError
+
+        if self.fail_first:
+            self.fail_first = False
+            time.sleep(0.2)
+            raise ProviderError("stream cut off", retryable=True)
+        if on_activity:
+            on_activity(0, True)
+        time.sleep(0.03)
+        if on_activity:
+            on_activity(10, True)
+        time.sleep(0.06)
+        result = self.mock.chat(messages, tools)
+        return dataclasses.replace(
+            result, usage={"input_tokens": 500, "output_tokens": 30, "estimated": False}
+        )
+
+
+class WorkflowTokenSpeedTests(CrashTestCase):
+    def test_tokens_per_second_in_events_and_run_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            manager.provider = StreamingWithUsage()
+            run = manager.create_run("Fix the crash", workflow="bugfix")
+            detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+
+            calls = [e for e in detail["events"] if e["type"] == "MODEL_CALL_FINISHED"]
+            first = calls[0]["data"]
+            self.assertEqual(first["attempts"], 2)
+            # Only the attempt that answered counts, not the failed one.
+            self.assertGreaterEqual(first["attempt_ms"], 80)
+            self.assertGreaterEqual(first["duration_ms"] - first["retry_wait_ms"] - first["attempt_ms"], 150)
+            for event in calls:
+                data = event["data"]
+                self.assertLessEqual(data["attempt_ms"], data["duration_ms"])
+                self.assertEqual(data["speed"]["output_tokens"], 30)
+                self.assertIsNotNone(data["speed"]["tokens_per_second"])
+                self.assertLess(data["speed"]["tokens_per_second"], 30 * 1000 / 80)
+                self.assertGreaterEqual(data["speed"]["first_token_ms"], 20)
+                self.assertGreater(data["speed"]["generation_tokens_per_second"],
+                                   data["speed"]["tokens_per_second"])
+                self.assertFalse(data["speed"]["estimated"])
+
+            speeds = detail["token_speed"]
+            total = speeds["total"]
+            self.assertEqual(total["model_calls"], len(calls))
+            self.assertEqual(total["output_tokens"], 30 * len(calls))
+            self.assertEqual(total["model_ms"], sum(e["data"]["attempt_ms"] for e in calls))
+            self.assertEqual(total["streamed_calls"], len(calls))
+            self.assertFalse(total["estimated"])
+            self.assertIn("developer", speeds["agents"])
+            self.assertEqual(list(speeds["by_model"]), ["mock"])
+            self.assertEqual(speeds["by_model"]["mock"]["model_calls"], len(calls))
+
+    def test_estimated_counts_give_an_estimated_speed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp)))
+            manager.provider = SlowDeveloper()
+            with mock.patch.object(ToolExecutor, "_tool_run_command", return_value="tests passed"):
+                run = manager.create_run("Fix the crash", workflow="bugfix")
+                detail = wait_for_run(manager, run["id"])
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            developer = detail["token_speed"]["agents"]["developer"]
+            self.assertTrue(developer["estimated"])
+            self.assertIsNotNone(developer["tokens_per_second"])
+            # The mock team answers in about 0 ms: too short to measure.
+            self.assertIsNone(detail["token_speed"]["agents"]["investigator"]["tokens_per_second"])
+
+
 class SlowDeveloper(ScriptedDeveloper):
     """ScriptedDeveloper whose developer model calls take ``delay`` seconds."""
 

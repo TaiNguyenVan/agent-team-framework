@@ -87,7 +87,7 @@ OPENAPI = {
         "/api/runs/{run_id}": {
             "get": {
                 "summary": "Get run detail, events, approvals, agent status, token usage, "
-                "timing, checkpoints, resumability, fix loop attempts and live agent activity",
+                "timing, tokens per second, checkpoints, resumability, fix loop attempts and live agent activity",
                 "parameters": [
                     {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
                 ],

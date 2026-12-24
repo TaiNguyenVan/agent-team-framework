@@ -87,7 +87,7 @@ python main.py
 AGENT_MOCK=1 python3 main.py
 ```
 
-Mở trình duyệt tại `http://127.0.0.1:8765/`, nhập một yêu cầu, chọn workflow rồi bấm **Run agent team**. Khi Developer muốn ghi file demo, dashboard sẽ hiện thẻ approval với diff so với file hiện tại (toàn bộ nội dung mới mở được ngay bên dưới). Bấm **Approve** để workflow chạy tiếp. Mỗi agent và cả run hiện thời gian gọi model và tool, cùng các lần gọi chậm nhất.
+Mở trình duyệt tại `http://127.0.0.1:8765/`, nhập một yêu cầu, chọn workflow rồi bấm **Run agent team**. Khi Developer muốn ghi file demo, dashboard sẽ hiện thẻ approval với diff so với file hiện tại (toàn bộ nội dung mới mở được ngay bên dưới). Bấm **Approve** để workflow chạy tiếp. Mỗi agent và cả run hiện thời gian gọi model và tool, cùng các lần gọi chậm nhất, và tốc độ sinh token (tokens/s; khi streaming có thêm thời gian tới token đầu và tốc độ viết câu trả lời).
 
 Chạy lệnh từ thư mục gốc của repo, vì workspace mặc định (`workspace-demo`) và database (`data/agent-team.db`) là đường dẫn tương đối.
 

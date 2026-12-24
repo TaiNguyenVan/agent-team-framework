@@ -26,6 +26,7 @@ from .tools import (
     find_secret_paths,
     is_valid_git_target,
 )
+from . import speed as token_speed
 from . import timing
 from . import usage as token_usage
 from .verdicts import FAIL, VERDICT_INSTRUCTION, parse_verdict
@@ -646,6 +647,7 @@ class WorkflowManager:
         run["token_usage"] = self.get_token_usage(run_id, run["events"])
         run["token_usage"]["by_model"] = token_usage.by_model(run["token_usage"], run["models"])
         run["timing"] = timing.summarize(run["events"])
+        run["token_speed"] = token_speed.summarize(run["events"])
         run["checkpoints"] = [
             {"step_index": cp["step_index"], "agent_id": cp["agent_id"], "created_at": cp["created_at"]}
             for cp in checkpoints
@@ -1389,9 +1391,10 @@ class WorkflowManager:
 
         Each retry is recorded as a MODEL_CALL_RETRY event. Cancelling the
         run during the wait stops it at once. ``stats``, if given, gets
-        ``attempts``, ``retry_wait_ms`` and, when the provider reports data
-        as it arrives, ``first_data_ms`` (from the start of the last attempt
-        to its first data) and ``streaming``.
+        ``attempts``, ``retry_wait_ms``, ``attempt_ms`` (how long the attempt
+        that answered took) and, when the provider reports data as it
+        arrives, ``first_data_ms`` (from the start of the last attempt to its
+        first data) and ``streaming``.
         """
         stats = stats if stats is not None else {}
         stats.update(attempts=0, retry_wait_ms=0)
@@ -1413,8 +1416,11 @@ class WorkflowManager:
             provider = self._provider_for(agent_id)
             try:
                 if _accepts_on_activity(provider):
-                    return provider.chat(messages, tools=tool_schemas, on_activity=on_activity)
-                return provider.chat(messages, tools=tool_schemas)
+                    result = provider.chat(messages, tools=tool_schemas, on_activity=on_activity)
+                else:
+                    result = provider.chat(messages, tools=tool_schemas)
+                stats["attempt_ms"] = _ms(time.monotonic() - attempt_started)
+                return result
             except ProviderError as exc:
                 if not exc.retryable or attempt >= attempts:
                     if exc.retryable and attempts > 1:
@@ -1715,17 +1721,20 @@ class WorkflowManager:
                     "duration_ms": duration_ms,
                     "attempts": stats.get("attempts", 1),
                     "retry_wait_ms": stats.get("retry_wait_ms", 0),
+                    "attempt_ms": stats.get("attempt_ms", duration_ms),
                     "first_data_ms": stats.get("first_data_ms"),
                     "streaming": stats.get("streaming"),
                     "tool_calls": len(result.tool_calls or []),
                 }
                 timing.add_model_call(step_timing, call_timing)
+                call_data = {**call_timing, "usage": call_usage, "model": self.model_label(agent_id)}
+                call_data["speed"] = token_speed.call_speed(call_data)
                 self.store.add_event(
                     run_id,
                     "MODEL_CALL_FINISHED",
                     f"{agent_id}: model call {turn + 1} took {duration_ms / 1000:.1f}s",
                     agent_id=agent_id,
-                    data={**call_timing, "usage": call_usage, "model": self.model_label(agent_id)},
+                    data=call_data,
                 )
             agent_usage = self._record_usage(run_id, agent_id, call_usage)
             self._check_token_limit(run_id, agent_id)
