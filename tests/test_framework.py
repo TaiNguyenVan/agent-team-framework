@@ -2663,12 +2663,13 @@ class StreamingWithUsage:
             self.fail_first = False
             time.sleep(0.2)
             raise ProviderError("stream cut off", retryable=True)
+        # Windows clocks tick in steps of about 16 ms, so the sleeps are long.
         if on_activity:
             on_activity(0, True)
-        time.sleep(0.03)
+        time.sleep(0.04)
         if on_activity:
             on_activity(10, True)
-        time.sleep(0.06)
+        time.sleep(0.12)
         result = self.mock.chat(messages, tools)
         return dataclasses.replace(
             result, usage={"input_tokens": 500, "output_tokens": 30, "estimated": False}
@@ -2688,14 +2689,14 @@ class WorkflowTokenSpeedTests(CrashTestCase):
             first = calls[0]["data"]
             self.assertEqual(first["attempts"], 2)
             # Only the attempt that answered counts, not the failed one.
-            self.assertGreaterEqual(first["attempt_ms"], 80)
+            self.assertGreaterEqual(first["attempt_ms"], 120)
             self.assertGreaterEqual(first["duration_ms"] - first["retry_wait_ms"] - first["attempt_ms"], 150)
             for event in calls:
                 data = event["data"]
                 self.assertLessEqual(data["attempt_ms"], data["duration_ms"])
                 self.assertEqual(data["speed"]["output_tokens"], 30)
                 self.assertIsNotNone(data["speed"]["tokens_per_second"])
-                self.assertLess(data["speed"]["tokens_per_second"], 30 * 1000 / 80)
+                self.assertLess(data["speed"]["tokens_per_second"], 30 * 1000 / 120)
                 self.assertGreaterEqual(data["speed"]["first_token_ms"], 20)
                 self.assertGreater(data["speed"]["generation_tokens_per_second"],
                                    data["speed"]["tokens_per_second"])
