@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .agents import agent_tree
 from .config import Settings
-from .dashboard import DASHBOARD_HTML
+from .dashboard import DASHBOARD_HTML, static_file
 from .openapi import OPENAPI
 from .reports import report_filename, run_report
 from .sandbox import DockerSandbox
@@ -129,7 +129,15 @@ def make_handler(manager: WorkflowManager, settings: Settings):
 
             try:
                 if path == "/":
-                    self._send_text(DASHBOARD_HTML, "text/html; charset=utf-8")
+                    self._send_text(
+                        DASHBOARD_HTML, "text/html; charset=utf-8", headers={"Cache-Control": "no-cache"}
+                    )
+                elif path.startswith("/static/"):
+                    asset = static_file(path.removeprefix("/static/"))
+                    if asset:
+                        self._send_text(asset[0], asset[1], headers={"Cache-Control": "no-cache"})
+                    else:
+                        self._send_json({"error": "file not found"}, 404)
                 elif path == "/health":
                     self._send_json({"status": "ok", "version": __version__, **settings.public_dict()})
                 elif path == "/api/agents":

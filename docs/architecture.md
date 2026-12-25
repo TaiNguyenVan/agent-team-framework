@@ -13,7 +13,7 @@ Version đầu ưu tiên bốn điều:
 
 ```mermaid
 flowchart TB
-    User[Người dùng] --> Dashboard[Dashboard tối thiểu<br/>app/dashboard.py]
+    User[Người dùng] --> Dashboard[Dashboard<br/>app/static/]
     User --> VSCode[VS Code<br/>xem/sửa code]
     Dashboard -->|HTTP JSON| API[HTTP API<br/>app/server.py]
     Dashboard -->|polling / SSE| API

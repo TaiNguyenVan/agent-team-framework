@@ -18,7 +18,7 @@ It is meant to run right away, to be easy to read, and to grow step by step. Eve
   - Tester + Unit Test / Integration Test / System Test
   - QA
 - Five workflows: `feature`, `bugfix`, `code-review` (read-only review of a git change such as `main...dev`), `analysis` (read-only root-cause analysis with fix ideas) and `brainstorming` (read-only planning: feature ideas, technology, architecture, side effects)
-- A minimal dashboard to start runs, follow each agent, read events and outputs, and approve tools
+- A dashboard to start runs, follow each agent on cards and a timeline, filter events and outputs, and approve tools (plain HTML, CSS and JavaScript in `app/static/`, light and dark theme)
 - A local HTTP API with Server-Sent Events and an OpenAPI description
 - Mock mode, to run every workflow without calling a model
 - An OpenAI-compatible provider (`/v1/chat/completions`) and an Anthropic (Claude) provider
@@ -80,7 +80,7 @@ python main.py
 AGENT_MOCK=1 python3 main.py
 ```
 
-Open `http://127.0.0.1:8765/`, type a request, pick a workflow and press **Run agent team**. When the Developer wants to write its demo file, the dashboard shows an approval card with a diff against the current file. Press **Approve** and the workflow goes on.
+Open `http://127.0.0.1:8765/`, type a request, pick a workflow and press **Chạy agent team**. The bar at the top shows the run's status, progress, tokens, speed and time; the agent cards light up as they work, and the **Timeline** tab shows when each agent ran. When the Developer wants to write its demo file, the **Cần duyệt** tab opens with an approval card and a diff against the current file. Press **Duyệt** (approve) and the workflow goes on. **Sáng/Tối** in the top bar switches between the light and dark theme.
 
 Run from the repository root (or pass `--workspace` and `--db` to `agent-team serve`): the default workspace (`workspace-demo`) and database (`data/agent-team.db`) are relative paths.
 

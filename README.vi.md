@@ -87,7 +87,7 @@ python main.py
 AGENT_MOCK=1 python3 main.py
 ```
 
-Mở trình duyệt tại `http://127.0.0.1:8765/`, nhập một yêu cầu, chọn workflow rồi bấm **Run agent team**. Khi Developer muốn ghi file demo, dashboard sẽ hiện thẻ approval với diff so với file hiện tại (toàn bộ nội dung mới mở được ngay bên dưới). Bấm **Approve** để workflow chạy tiếp. Mỗi agent và cả run hiện thời gian gọi model và tool, cùng các lần gọi chậm nhất, và tốc độ sinh token (tokens/s; khi streaming có thêm thời gian tới token đầu và tốc độ viết câu trả lời).
+Mở trình duyệt tại `http://127.0.0.1:8765/`, nhập một yêu cầu, chọn workflow rồi bấm **Chạy agent team**. Thanh trên cùng hiện trạng thái, tiến độ, tokens, tốc độ và thời gian của run; thẻ agent sáng lên khi agent làm việc, và tab **Timeline** cho thấy mỗi agent chạy lúc nào, bao lâu, chờ duyệt bao lâu. Khi Developer muốn ghi file demo, tab **Cần duyệt** tự mở với thẻ approval và diff so với file hiện tại (toàn bộ nội dung mới mở được ngay bên dưới). Bấm **Duyệt** để workflow chạy tiếp. Nút **Sáng/Tối** trên thanh đầu đổi giao diện sáng/tối. Mỗi agent và cả run hiện thời gian gọi model và tool, cùng các lần gọi chậm nhất, và tốc độ sinh token (tokens/s; khi streaming có thêm thời gian tới token đầu và tốc độ viết câu trả lời).
 
 Chạy lệnh từ thư mục gốc của repo, vì workspace mặc định (`workspace-demo`) và database (`data/agent-team.db`) là đường dẫn tương đối.
 
@@ -314,7 +314,8 @@ agent-team-framework/
 │   ├── tools.py            # Tool file/shell/git có giới hạn workspace và approval
 │   ├── store.py            # SQLite: runs/events/approvals
 │   ├── server.py           # HTTP API + SSE + phục vụ dashboard/docs
-│   ├── dashboard.py        # Dashboard HTML/CSS/JS tối thiểu
+│   ├── dashboard.py        # Đọc và phục vụ các file dashboard
+│   ├── static/             # Dashboard: dashboard.html, dashboard.css, dashboard.js
 │   ├── evals.py            # Eval chất lượng: python -m app.evals
 │   ├── replay.py           # Ghi lại và phát lại câu trả lời model
 │   └── openapi.py          # Mô tả OpenAPI

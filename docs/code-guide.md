@@ -27,7 +27,7 @@ if __name__ == "__main__":
 | `app/workflow.py` | Điều phối team, approval, cancel, retry, checkpoint, nhật ký bước và Resume giữa bước, heartbeat | Song song hóa, vòng lặp sửa lỗi |
 | `app/snapshots.py` | Snapshot và khôi phục workspace bằng git, không đụng branch/index | Diff giữa các bước trên dashboard |
 | `app/server.py` | HTTP routes, SSE, docs | Thêm endpoint/auth |
-| `app/dashboard.py` | UI tối thiểu | Nối Agent Tree Dashboard đầy đủ |
+| `app/dashboard.py`, `app/static/` | Dashboard: HTML, CSS và JavaScript thuần (không build, không thư viện, chạy offline); `server.py` phục vụ trang ở `/` và đúng các file trong `STATIC_FILES` ở `/static/<tên>` | Thêm biểu đồ, thông báo trình duyệt, adapter AG-UI |
 | `app/openapi.py` | Mô tả API | Cập nhật khi thêm endpoint |
 
 ## 3. Luồng code khi tạo run
