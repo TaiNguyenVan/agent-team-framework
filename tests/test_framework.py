@@ -180,6 +180,40 @@ class ServerTests(unittest.TestCase):
                 thread.join(timeout=10)
                 self.assertFalse(thread.is_alive())
 
+    def raw_get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", path, headers={"Host": f"127.0.0.1:{self.port}"})
+        response = conn.getresponse()
+        body = response.read().decode("utf-8")
+        conn.close()
+        return response.status, response.getheader("Content-Type"), body
+
+    def test_dashboard_page_and_its_files_are_served(self):
+        from app.dashboard import DASHBOARD_CSS, DASHBOARD_JS
+        status, kind, page = self.raw_get("/")
+        self.assertEqual(status, 200)
+        self.assertTrue(kind.startswith("text/html"))
+        self.assertIn('href="/static/dashboard.css"', page)
+        self.assertIn('src="/static/dashboard.js"', page)
+        status, kind, css = self.raw_get("/static/dashboard.css")
+        self.assertEqual((status, kind), (200, "text/css; charset=utf-8"))
+        self.assertEqual(css, DASHBOARD_CSS)
+        status, kind, js = self.raw_get("/static/dashboard.js")
+        self.assertEqual((status, kind), (200, "text/javascript; charset=utf-8"))
+        self.assertEqual(js, DASHBOARD_JS)
+        # Only the listed files: no other file in app/ or a parent folder.
+        for path in ("/static/dashboard.html", "/static/../dashboard.py", "/static/%2e%2e/server.py", "/static/"):
+            self.assertEqual(self.raw_get(path)[0], 404, path)
+
+    def test_dashboard_keeps_every_element_its_script_uses(self):
+        import re
+        from app.dashboard import DASHBOARD_HTML, DASHBOARD_JS
+        ids = set(re.findall(r"\$\('([A-Za-z][\w-]*)'\)", DASHBOARD_JS))
+        ids |= set(re.findall(r"getElementById\('([A-Za-z][\w-]*)'\)", DASHBOARD_JS))
+        self.assertTrue(ids)
+        for element_id in sorted(ids):
+            self.assertIn(f'id="{element_id}"', DASHBOARD_HTML, element_id)
+
     def test_foreign_host_is_refused(self):
         # DNS rebinding: the browser sends the attacker's host name.
         status, _ = self.request("GET", "/api/runs", headers={"Host": f"evil.example:{self.port}"})
@@ -2519,11 +2553,11 @@ class WriteDiffTests(unittest.TestCase):
             self.assertEqual((Path(tmp) / "sub" / "a.txt").read_text(encoding="utf-8"), "hi\n")
 
     def test_dashboard_draws_the_diff(self):
-        from app.dashboard import DASHBOARD_HTML
+        from app.dashboard import DASHBOARD_JS
 
-        self.assertIn("approvalBody(a)", DASHBOARD_HTML)
-        self.assertIn('class="diff"', DASHBOARD_HTML)
-        self.assertIn("Toàn bộ nội dung mới", DASHBOARD_HTML)
+        self.assertIn("approvalBody(a)", DASHBOARD_JS)
+        self.assertIn('class="diff"', DASHBOARD_JS)
+        self.assertIn("Toàn bộ nội dung mới", DASHBOARD_JS)
 
 
 class TimingSummaryTests(unittest.TestCase):
@@ -2637,13 +2671,13 @@ class TokenSpeedTests(unittest.TestCase):
         self.assertIsNone(speed.summarize([])["total"]["tokens_per_second"])
 
     def test_dashboard_shows_tokens_per_second(self):
-        from app.dashboard import DASHBOARD_HTML
+        from app.dashboard import DASHBOARD_JS
 
-        self.assertIn("speedHtml(speeds[a.id])", DASHBOARD_HTML)
-        self.assertIn("speedHtml(speeds.total", DASHBOARD_HTML)
-        self.assertIn("speedByModelHtml(speeds.by_model)", DASHBOARD_HTML)
-        self.assertIn("tokens/s", DASHBOARD_HTML)
-        self.assertIn("token đầu", DASHBOARD_HTML)
+        self.assertIn("speedHtml(speeds[a.id])", DASHBOARD_JS)
+        self.assertIn("speedHtml(speeds.total", DASHBOARD_JS)
+        self.assertIn("speedByModelHtml(speeds.by_model)", DASHBOARD_JS)
+        self.assertIn("tokens/s", DASHBOARD_JS)
+        self.assertIn("token đầu", DASHBOARD_JS)
 
 
 class StreamingWithUsage:
@@ -4468,9 +4502,9 @@ class AnalysisBrainstormingTests(CrashTestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-        from app.dashboard import DASHBOARD_HTML
+        from app.dashboard import DASHBOARD_JS
         from app.openapi import OPENAPI
-        self.assertIn("/report", DASHBOARD_HTML)
+        self.assertIn("/report", DASHBOARD_JS)
         self.assertIn("/api/runs/{run_id}/report", OPENAPI["paths"])
 
 
@@ -4722,9 +4756,10 @@ class PriorWorkTests(CrashTestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-        from app.dashboard import DASHBOARD_HTML
-        for text in ("questionHtml", "continue_from", "id=\"prior\""):
-            self.assertIn(text, DASHBOARD_HTML)
+        from app.dashboard import DASHBOARD_HTML, DASHBOARD_JS
+        for text in ("questionHtml", "continue_from"):
+            self.assertIn(text, DASHBOARD_JS)
+        self.assertIn('id="prior"', DASHBOARD_HTML)
 
 
 EXAMPLE_WORKFLOWS = Path(__file__).resolve().parent.parent / "examples" / "workflows"
@@ -5118,8 +5153,8 @@ class CustomWorkflowRunTests(CrashTestCase):
             finally:
                 server.shutdown()
                 server.server_close()
-        from app.dashboard import DASHBOARD_HTML
-        self.assertIn("w.custom", DASHBOARD_HTML)
+        from app.dashboard import DASHBOARD_JS
+        self.assertIn("w.custom", DASHBOARD_JS)
 
 
 GEMINI_SIG = {"google": {"thought_signature": "CvcQAdHtim/pKv/c0ClPFkYA=="}}

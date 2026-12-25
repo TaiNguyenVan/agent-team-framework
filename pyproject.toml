@@ -46,5 +46,6 @@ agent_team = "app"
 "agent_team.evals_data" = "evals"
 
 [tool.setuptools.package-data]
+agent_team = ["static/*.html", "static/*.css", "static/*.js"]
 "agent_team.docs" = ["*.md"]
 "agent_team.evals_data" = ["cases/*.json", "recordings/*/*.jsonl"]

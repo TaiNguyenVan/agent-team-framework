@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Agent Team</title>
+  <script>
+    // Apply the saved theme before the page paints, so it never flashes.
+    try { const t = localStorage.getItem('agent-team-theme'); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/static/dashboard.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">AT</span>
+    <div>
+      <b>Agent Team</b>
+      <div class="roles"><span>PO</span><span>Architect</span><span>Dev</span><span>Tester</span><span>QA</span></div>
+    </div>
+  </div>
+  <div id="meta" class="chips"></div>
+  <div class="top-actions">
+    <a class="ghost" href="/docs" target="_blank" rel="noopener">Docs</a>
+    <button id="themeBtn" class="ghost" type="button" onclick="toggleTheme()" title="Đổi giao diện sáng/tối">Sáng</button>
+  </div>
+</header>
+
+<div id="kpis" class="kpis empty">
+  <div class="kpi"><span>Trạng thái</span><b id="kpiStatus">Chưa có run</b></div>
+  <div class="kpi wide"><span>Tiến độ</span><b id="kpiProgress">0/0 bước</b><div class="bar"><i id="kpiBar"></i></div></div>
+  <div class="kpi"><span>Tokens</span><b id="kpiTokens">–</b></div>
+  <div class="kpi"><span>Tốc độ</span><b id="kpiSpeed">–</b></div>
+  <div class="kpi"><span>Thời gian làm việc</span><b id="kpiTime">–</b></div>
+  <div class="kpi"><span>Cần bạn</span><b id="kpiPending">0</b></div>
+</div>
+
+<main class="layout">
+  <aside class="col">
+    <section class="card">
+      <h2>Run mới</h2>
+      <label for="workflow">Workflow</label>
+      <select id="workflow" onchange="onWorkflowChange()"></select>
+      <div id="workflowInfo" class="hint"></div>
+      <div id="targetBox" style="display:none">
+        <label for="target">Git target (ref hoặc range)</label>
+        <input id="target" placeholder="main...dev" value="main...dev" />
+      </div>
+      <label for="task">Yêu cầu</label>
+      <textarea id="task" placeholder="Nhập yêu cầu công việc...">Tạo một tính năng nhỏ và kiểm chứng bằng test.</textarea>
+      <details id="priorBox"><summary>Phân tích hoặc kế hoạch có sẵn (không bắt buộc)</summary>
+        <textarea id="prior" placeholder="Dán phân tích, kế hoạch hoặc ghi chú bạn đã có. Agent kiểm chứng từng nhận định rồi làm tiếp."></textarea>
+      </details>
+      <div id="continueBox" class="hint"></div>
+      <div class="actions">
+        <button class="primary" type="button" onclick="createRun()">Chạy agent team</button>
+        <button type="button" onclick="cancelRun()">Dừng run</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Runs gần đây</h2>
+      <div id="runs" class="runs hint">Chưa có run.</div>
+    </section>
+
+    <section class="card">
+      <h2>Run đang xem</h2>
+      <div id="runInfo" class="hint">Chưa có run.</div>
+      <div id="fixLoop"></div>
+      <div id="resumeBox"></div>
+    </section>
+  </aside>
+
+  <section class="col center">
+    <div class="center-head">
+      <h2>Đội agent</h2>
+      <div class="legend">
+        <span class="dot running"></span>đang chạy
+        <span class="dot waiting_approval"></span>chờ duyệt
+        <span class="dot done"></span>xong
+        <span class="dot stopped"></span>dừng
+      </div>
+    </div>
+    <div id="tree" class="tree"></div>
+  </section>
+
+  <aside class="col right" id="right">
+    <nav class="tabs" role="tablist">
+      <button type="button" data-tab="approvals" onclick="showTab('approvals')">Cần duyệt <span id="pendingBadge" class="badge" hidden>0</span></button>
+      <button type="button" data-tab="timeline" onclick="showTab('timeline')">Timeline</button>
+      <button type="button" data-tab="events" onclick="showTab('events')">Sự kiện</button>
+      <button type="button" data-tab="result" onclick="showTab('result')">Kết quả</button>
+    </nav>
+    <div class="tabpane" data-pane="approvals">
+      <div id="approvals"></div>
+      <div id="noApprovals" class="empty-state">Không có gì cần bạn duyệt lúc này.</div>
+    </div>
+    <div class="tabpane" data-pane="timeline">
+      <div id="timeline" class="empty-state">Timeline hiện khi có run.</div>
+    </div>
+    <div class="tabpane" data-pane="events">
+      <div class="filters">
+        <select id="eventAgent" onchange="renderEvents(true)"><option value="">Mọi agent</option></select>
+        <input id="eventSearch" placeholder="Tìm trong sự kiện" oninput="renderEvents(true)" />
+        <label class="check"><input id="eventErrors" type="checkbox" onchange="renderEvents(true)" /> Chỉ lỗi</label>
+      </div>
+      <div id="events" class="events hint">Sự kiện sẽ hiện tại đây.</div>
+    </div>
+    <div class="tabpane" data-pane="result">
+      <div id="report" class="empty-state">Kết quả hiện khi run xong.</div>
+    </div>
+  </aside>
+</main>
+<script src="/static/dashboard.js"></script>
+</body>
+</html>

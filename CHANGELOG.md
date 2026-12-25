@@ -4,6 +4,7 @@
 
 ### Added
 
+- A new dashboard look: a status bar with progress, tokens, tokens/s, time and what waits for you; agent cards grouped by team with a status badge and a working indicator; a right panel with tabs for approvals (opens by itself when something waits), a timeline of when each agent ran and waited for approval, events filtered by agent, text or errors, and the result; tokens per agent as bars; a light and a dark theme (remembered in the browser). The page is now plain files in `app/static/` (`dashboard.html`, `dashboard.css`, `dashboard.js`) served at `/` and `/static/`, still with no build step or library.
 - `analysis` workflow: a read-only analysis of a bug or behavior that reports evidence, ranked root-cause hypotheses and fix ideas, without fixing anything.
 - `brainstorming` workflow: read-only planning help with feature ideas, technology and architecture options, side effects, risks and a phased plan.
 - Read-only workflows refuse every tool that needs approval in `ToolExecutor` too, before asking.
@@ -25,6 +26,7 @@ Packaging and the first release with a version tag.
 
 ### Added
 
+- A new dashboard look: a status bar with progress, tokens, tokens/s, time and what waits for you; agent cards grouped by team with a status badge and a working indicator; a right panel with tabs for approvals (opens by itself when something waits), a timeline of when each agent ran and waited for approval, events filtered by agent, text or errors, and the result; tokens per agent as bars; a light and a dark theme (remembered in the browser). The page is now plain files in `app/static/` (`dashboard.html`, `dashboard.css`, `dashboard.js`) served at `/` and `/static/`, still with no build step or library.
 - `pip install` support (`pyproject.toml`): the code installs as the package `agent_team`, with the `agent-team` command (`serve`, `eval`) and `python -m agent_team`. No runtime dependencies. (#16)
 - English README; the Vietnamese one is `README.vi.md`. (#16)
 - Independent steps run at the same time (Researcher, Analyzer, Investigator; the three test steps), and a lock per workspace so two runs never write the same files at once. (#15)

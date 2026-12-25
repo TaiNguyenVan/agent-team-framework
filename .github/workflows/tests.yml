@@ -55,3 +55,4 @@ jobs:
           python -m agent_team --version
           agent-team eval --fail-under 0.5
           python -c "import agent_team, agent_team.server, agent_team.mcp; print(agent_team.__version__)"
+          python -c "from agent_team.dashboard import DASHBOARD_JS; assert 'loadMeta' in DASHBOARD_JS; print('dashboard files OK')"
