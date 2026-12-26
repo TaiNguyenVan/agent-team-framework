@@ -59,7 +59,9 @@ class AgentRegistryTests(unittest.TestCase):
         tree = agent_tree()
         self.assertEqual([node["id"] for node in tree], ["po", "architect", "developer", "tester", "qa"])
         by_id = {node["id"]: node for node in tree}
-        self.assertEqual([a["id"] for a in by_id["po"]["subagents"]], ["scrum-master"])
+        self.assertEqual(
+            [a["id"] for a in by_id["po"]["subagents"]], ["scrum-master", "requirement-analyst"]
+        )
         self.assertEqual([a["id"] for a in by_id["architect"]["subagents"]], ["tech-lead"])
         self.assertEqual(
             [a["id"] for a in by_id["developer"]["subagents"]],
@@ -69,7 +71,7 @@ class AgentRegistryTests(unittest.TestCase):
             [a["id"] for a in by_id["tester"]["subagents"]],
             ["unit-test", "integration-test", "system-test"],
         )
-        self.assertEqual(len(AGENT_BY_ID), 13)
+        self.assertEqual(len(AGENT_BY_ID), 14)
 
 
 class ToolTests(unittest.TestCase):
@@ -205,7 +207,8 @@ class ServerTests(unittest.TestCase):
 class WorkflowRegistryTests(unittest.TestCase):
     def test_workflows_are_consistent(self):
         self.assertEqual(
-            set(WORKFLOWS), {"feature", "bugfix", "code-review", "analysis", "brainstorming"}
+            set(WORKFLOWS),
+            {"feature", "bugfix", "code-review", "analysis", "brainstorming", "requirement-analysis"},
         )
         for workflow in WORKFLOWS.values():
             self.assertIn(workflow.result_agent, workflow.agent_ids, workflow.id)
@@ -228,7 +231,12 @@ class WorkflowRegistryTests(unittest.TestCase):
         self.assertEqual(WORKFLOWS["bugfix"].fix_loop.gates, ("unit-test", "qa"))
 
     def test_feature_runs_whole_team(self):
-        self.assertEqual(len(WORKFLOWS["feature"].steps), len(AGENT_BY_ID))
+        # Every agent but the Requirement Analyst, who only works in
+        # requirement-analysis.
+        self.assertEqual(
+            set(WORKFLOWS["feature"].agent_ids), set(AGENT_BY_ID) - {"requirement-analyst"}
+        )
+        self.assertEqual(len(WORKFLOWS["feature"].steps), len(AGENT_BY_ID) - 1)
 
     def test_code_review_is_read_only_and_skips_build_agents(self):
         review = WORKFLOWS["code-review"]
@@ -360,7 +368,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertIn("APPROVAL_REQUESTED", event_types)
             self.assertIn("RUN_FINISHED", event_types)
             self.assertEqual(detail["workflow"], "feature")
-            self.assertNotIn("skipped", detail["agent_status"].values())
+            skipped = [a for a, s in detail["agent_status"].items() if s == "skipped"]
+            self.assertEqual(skipped, ["requirement-analyst"])
 
     def _settings(self, root: Path, workspace: Path) -> Settings:
         return Settings(
@@ -4364,7 +4373,7 @@ class AnalysisBrainstormingTests(CrashTestCase):
             self.assertNotIn("WORKSPACE_LOCK_WAIT", [e["type"] for e in detail["events"]])
 
     def test_a_model_that_tries_to_fix_changes_nothing(self):
-        for workflow_id in ("analysis", "brainstorming"):
+        for workflow_id in ("analysis", "brainstorming", "requirement-analysis"):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 manager = WorkflowManager(self._settings(root, snapshots=False))
@@ -4889,8 +4898,8 @@ class CustomWorkflowFileTests(unittest.TestCase):
             self._write(root, "notes.txt", "not a workflow")
             self.assertEqual([w.id for w in load_workflows(root)], ["ay", "bee"])
             ids = list(all_workflows(root))
-            self.assertEqual(ids[:5], list(WORKFLOWS))
-            self.assertEqual(ids[5:], ["ay", "bee"])
+            self.assertEqual(ids[:len(WORKFLOWS)], list(WORKFLOWS))
+            self.assertEqual(ids[len(WORKFLOWS):], ["ay", "bee"])
             self._write(root, "c.json", custom_workflow(id="ay"))
             with self.assertRaises(WorkflowFileError) as caught:
                 load_workflows(root)
@@ -4908,7 +4917,7 @@ class CustomWorkflowFileTests(unittest.TestCase):
             self.assertEqual(main(["workflows", str(EXAMPLE_WORKFLOWS)]), 0)
         self.assertIn("security-review - Security review (custom, security-review.json; read-only)", out.getvalue())
         self.assertIn("investigator + analyzer -> developer", out.getvalue())
-        self.assertIn("7 workflows (2 custom", out.getvalue())
+        self.assertIn(f"{len(WORKFLOWS) + 2} workflows (2 custom", out.getvalue())
         with tempfile.TemporaryDirectory() as tmp:
             bad = self._write(Path(tmp), "bad.json", custom_workflow(id="feature"))
             err = io.StringIO()
@@ -4933,7 +4942,7 @@ class CustomWorkflowRunTests(CrashTestCase):
             root = Path(tmp)
             manager = self._manager(root, custom_workflow())
             listed = {w["id"]: w for w in manager.workflow_list()}
-            self.assertEqual(list(listed)[:5], list(WORKFLOWS))
+            self.assertEqual(list(listed)[:len(WORKFLOWS)], list(WORKFLOWS))
             self.assertTrue(listed["two-step"]["custom"])
             self.assertEqual(listed["two-step"]["agents"], ["analyzer", "qa"])
             run = manager.create_run("Check the greeting", workflow="two-step")
@@ -5308,3 +5317,231 @@ class GeminiThoughtSignatureTests(CrashTestCase):
             self.assertEqual(provider.analyzer_calls, 1)
             self.assertEqual(len(endpoint.payloads), 2)
             self._assert_signed_history(endpoint)
+
+
+CALCULATOR_REQUIREMENT = (
+    "Tính năng calculator của app cần hỗ trợ thứ tự: trong ngoặc trước rồi mới tới nhân chia cộng trừ."
+)
+
+REQUIREMENT_REPORT = r"""## Summary
+
+Máy tính cần tính trong ngoặc trước, rồi nhân chia, rồi cộng trừ.
+
+## Clarifying questions
+
+| ID | Question | Why it matters | Options | Proposed default | Affects |
+| --- | --- | --- | --- | --- | --- |
+| Q1 | Chỉ ngoặc tròn hay cả [ ] { }? | Đổi bộ test | ( ) / ( ) [ ] { } | ( ) | R1 |
+
+## 5. Ca kiểm thử
+
+ID | Use case | Requirement | Question | Type | Preconditions | Input / steps | Expected result | Priority
+---|:---:|---|---|---|---|---|---|---
+**TC-01** | UC-01 | R1 | - | positive | none | `2*(3+4)` | 14 | high
+TC-02 | UC-01 | R2 | Q2 | boundary | none | `-3+4` | 1 | medium
+TC-03 | UC-02 | R1 | - | error | none | `2 \| 3` | Báo lỗi "Biểu thức không hợp lệ"
+TC-04 | UC-02 | R1 | Q1 | negative | none | `=1+1` | Báo lỗi | low
+
+## Traceability
+
+| R | Test cases |
+| --- | --- |
+| R1 | TC-01, TC-03 |
+"""
+
+
+class TestCaseTableTests(unittest.TestCase):
+    """app/testcases.py: the test case table of a result, as CSV and JSON."""
+
+    def test_finds_the_table_under_a_translated_numbered_heading(self):
+        from app.testcases import extract_test_cases
+        columns, rows = extract_test_cases(REQUIREMENT_REPORT)
+        self.assertEqual(columns[0], "ID")
+        self.assertEqual(columns[-1], "Priority")
+        self.assertEqual([r[0] for r in rows], ["**TC-01**", "TC-02", "TC-03", "TC-04"])
+        # An escaped pipe stays in its cell; a short row is padded.
+        self.assertEqual(rows[2][6], "`2 | 3`")
+        self.assertEqual(rows[2][8], "")
+        self.assertEqual(len({len(r) for r in rows}), 1)
+
+    def test_other_tables_and_plain_text_are_no_test_cases(self):
+        from app.testcases import extract_test_cases
+        self.assertIsNone(extract_test_cases(""))
+        self.assertIsNone(extract_test_cases("## Test cases\n\nNone yet."))
+        questions = REQUIREMENT_REPORT.split("## 5.")[0]
+        self.assertIsNone(extract_test_cases(questions))
+        no_ids = "| ID | Name |\n| --- | --- |\n| x | y |\n"
+        self.assertIsNone(extract_test_cases(no_ids))
+        # Without a heading, the first table of test ids still counts.
+        anywhere = "Intro\n\n| ID | Input |\n|---|---|\n| TC-1 | `1` |\n"
+        self.assertEqual(extract_test_cases(anywhere)[1], [["TC-1", "`1`"]])
+
+    def test_csv_is_safe_for_spreadsheets(self):
+        import csv as csv_module
+        import io
+        from app.testcases import extract_test_cases, to_csv, to_records
+        text = to_csv(*extract_test_cases(REQUIREMENT_REPORT))
+        self.assertTrue(text.startswith("\ufeffID,Use case,"))
+        rows = list(csv_module.reader(io.StringIO(text[1:])))
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[1][6], "2*(3+4)")      # backticks dropped
+        self.assertEqual(rows[1][3], "-")            # a lone dash stays
+        self.assertEqual(rows[2][6], "'-3+4")        # would run as a formula
+        self.assertEqual(rows[4][6], "'=1+1")
+        self.assertEqual(rows[3][6], "2 | 3")
+        self.assertIn('"Báo lỗi ""Biểu thức không hợp lệ"""', text)
+        records = to_records(*extract_test_cases(REQUIREMENT_REPORT))
+        self.assertEqual(records[1]["Input / steps"], "-3+4")
+        self.assertEqual(records[0]["Expected result"], "14")
+
+
+class GeminiRequirementTeam:
+    """Every agent of requirement-analysis answers from a fake Gemini
+    OpenAI-compatible endpoint: the Requirement Analyst first lists files
+    with a signed tool call (HTTP 400 if the signature is not sent back), the
+    System Test writes a test case table, the others answer in text."""
+
+    def __init__(self):
+        self.payloads = []
+
+    def __call__(self, request, timeout):
+        payload = json.loads(request.data)
+        self.payloads.append(payload)
+        agent = agent_of(payload["messages"])
+        for message in payload["messages"]:
+            for call in message.get("tool_calls") or []:
+                if call.get("extra_content") != GEMINI_SIG:
+                    raise http_error(400, body=b'{"error": {"message": "missing thought_signature"}}')
+        has_tool = any(m.get("role") == "tool" for m in payload["messages"])
+        if agent == "requirement-analyst" and not has_tool:
+            delta = {"role": "assistant", "tool_calls": [{
+                "extra_content": GEMINI_SIG, "id": "fc-1", "type": "function",
+                "function": {"name": "list_files", "arguments": "{}"}}]}
+            finish = "tool_calls"
+        else:
+            text = REQUIREMENT_REPORT if agent == "system-test" else f"## {agent}\n\n- R1: ngoặc trước."
+            delta = {"role": "assistant", "content": text, "extra_content": GEMINI_SIG}
+            finish = "stop"
+        lines = sse({"choices": [{"delta": delta, "index": 0}]},
+                    {"choices": [{"delta": {}, "finish_reason": finish, "index": 0}],
+                     "usage": {"prompt_tokens": 100, "completion_tokens": 50}})
+        return FakeHTTPResponse(content_type="text/event-stream", lines=lines)
+
+
+class RequirementAnalysisTests(CrashTestCase):
+    """The read-only requirement-analysis workflow and its test case export."""
+
+    def test_workflow_shape(self):
+        from app.workflows import NO_CHANGES, TEST_CASE_HEADER
+        workflow = WORKFLOWS["requirement-analysis"]
+        self.assertTrue(workflow.read_only)
+        self.assertFalse(workflow.requires_target)
+        self.assertIsNone(workflow.fix_loop)
+        self.assertEqual(workflow.agent_ids,
+                         ("requirement-analyst", "analyzer", "investigator", "qa", "system-test"))
+        self.assertEqual(workflow.result_agent, "system-test")
+        self.assertEqual(workflow.public_dict()["parallel_groups"], [["analyzer", "investigator"]])
+        for index, step in enumerate(workflow.steps):
+            tools = effective_tools(workflow, step, AGENT_BY_ID[step.agent_id])
+            self.assertFalse(set(tools) & APPROVAL_REQUIRED, step.agent_id)
+            self.assertIn("read_file", tools)
+            self.assertEqual("ask_user" in tools, index == 0, step.agent_id)
+            self.assertIn(NO_CHANGES, step.instructions)
+            self.assertIn("language of the task", step.instructions)
+        final = workflow.steps[-1].instructions
+        self.assertIn(TEST_CASE_HEADER, final)
+        for heading in ("Requirement statements", "Clarifying questions", "Use cases",
+                        "Test cases", "Traceability", "Open items"):
+            self.assertIn(heading, final)
+        analyst = AGENT_BY_ID["requirement-analyst"]
+        self.assertEqual(analyst.parent_id, "po")
+        self.assertFalse(set(analyst.tools) & APPROVAL_REQUIRED)
+
+    def _serve(self, manager, settings):
+        server = ThreadingHTTPServer(("127.0.0.1", settings.port), make_handler(manager, settings))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def get(path):
+            conn = http.client.HTTPConnection("127.0.0.1", settings.port, timeout=10)
+            conn.request("GET", path, headers={"Host": f"127.0.0.1:{settings.port}"})
+            response = conn.getresponse()
+            body = response.read().decode("utf-8")
+            headers = dict(response.getheaders())
+            conn.close()
+            return response.status, headers, body
+
+        return get
+
+    def _port(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def test_mock_run_exports_test_cases(self):
+        from app.reports import run_report
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = self._settings(Path(tmp), snapshots=False, port=self._port())
+            manager = WorkflowManager(settings)
+            get = self._serve(manager, settings)
+            run = manager.create_run(CALCULATOR_REQUIREMENT, workflow="requirement-analysis")
+            detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            self.assertEqual(detail["approvals"], [])
+            started = [e["agent_id"] for e in detail["events"] if e["type"] == "AGENT_STARTED"]
+            self.assertEqual(started[0], "requirement-analyst")
+            self.assertEqual(set(started[1:3]), {"analyzer", "investigator"})
+            self.assertEqual(started[3:], ["qa", "system-test"])
+            self.assertEqual(detail["agent_status"]["developer"], "skipped")
+            self.assertNotIn("WORKSPACE_LOCK_WAIT", [e["type"] for e in detail["events"]])
+            self.assertIn("| TC-01 |", detail["result"])
+            report = run_report(manager.store.get_run(run["id"]))
+            self.assertTrue(report.startswith("# Requirement analysis report\n"))
+            self.assertIn(f"- Test cases: 3, also as CSV at `/api/runs/{run['id']}/test-cases.csv`", report)
+
+            status, headers, body = get(f"/api/runs/{run['id']}/test-cases.csv")
+            self.assertEqual(status, 200, body)
+            self.assertTrue(headers["Content-Type"].startswith("text/csv"))
+            self.assertIn(f'filename="test-cases-{run["id"]}.csv"', headers["Content-Disposition"])
+            self.assertTrue(body.startswith("\ufeffID,Use case,Requirement,"))
+            self.assertIn("TC-02,UC-01,R1,Q1,boundary,none,'-3+4,", body)
+            status, _, body = get(f"/api/runs/{run['id']}/test-cases.json")
+            self.assertEqual(status, 200, body)
+            data = json.loads(body)
+            self.assertEqual(data["columns"][0], "ID")
+            self.assertEqual([t["ID"] for t in data["test_cases"]], ["TC-01", "TC-02", "TC-03"])
+            self.assertEqual(data["test_cases"][2]["Input / steps"], "2 | 3")
+
+            other = manager.create_run("Plan a CSV export", workflow="brainstorming")
+            wait_for_run(manager, other["id"], approve=False)
+            status, _, body = get(f"/api/runs/{other['id']}/test-cases.csv")
+            self.assertEqual(status, 404)
+            self.assertIn("no test case table", body)
+            self.assertEqual(get("/api/runs/nope/test-cases.json")[0], 404)
+            self.assertNotIn("Test cases:", run_report(manager.store.get_run(other["id"])))
+
+    def test_runs_on_gemini_openai_compatible_endpoint(self):
+        from app.provider import OpenAICompatibleProvider
+        from app.testcases import extract_test_cases
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = WorkflowManager(self._settings(Path(tmp), snapshots=False))
+            manager.provider = OpenAICompatibleProvider(Settings(
+                mock=False, base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+                api_key="k", model="gemini-2.5-flash",
+            ))
+            endpoint = GeminiRequirementTeam()
+            with mock.patch("urllib.request.urlopen", side_effect=endpoint):
+                run = manager.create_run(CALCULATOR_REQUIREMENT, workflow="requirement-analysis")
+                detail = wait_for_run(manager, run["id"], approve=False)
+            self.assertEqual(detail["status"], "completed", detail.get("error"))
+            # Six model calls: the analyst's tool round and one answer per step.
+            self.assertEqual(len(endpoint.payloads), 6)
+            for payload in endpoint.payloads:
+                names = {t["function"]["name"] for t in payload.get("tools") or []}
+                self.assertFalse(names & APPROVAL_REQUIRED)
+            first = [p for p in endpoint.payloads if agent_of(p["messages"]) == "requirement-analyst"]
+            self.assertIn("ask_user", {t["function"]["name"] for t in first[0]["tools"]})
+            self.assertIn(CALCULATOR_REQUIREMENT, first[0]["messages"][1]["content"])
+            self.assertEqual(len(extract_test_cases(detail["result"])[1]), 4)
+            self.assertFalse(detail["token_usage"]["total"].get("estimated"))

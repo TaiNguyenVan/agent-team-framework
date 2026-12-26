@@ -14,6 +14,7 @@ from .config import Settings
 from .dashboard import DASHBOARD_HTML
 from .openapi import OPENAPI
 from .reports import report_filename, run_report
+from .testcases import csv_filename, extract_test_cases, to_csv, to_records
 from .sandbox import DockerSandbox
 from .workflow import FINAL_STATUSES, RunNotResumable, WorkflowManager
 
@@ -176,6 +177,24 @@ def make_handler(manager: WorkflowManager, settings: Settings):
                             "text/markdown; charset=utf-8",
                             headers={
                                 "Content-Disposition": f'inline; filename="{report_filename(run)}"'
+                            },
+                        )
+                elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/test-cases\.(csv|json)", path):
+                    run = manager.store.get_run(match.group(1))
+                    table = extract_test_cases(run.get("result") or "") if run else None
+                    if table is None:
+                        self._send_json(
+                            {"error": "run not found" if not run else "run has no test case table"}, 404
+                        )
+                    elif match.group(2) == "json":
+                        columns, rows = table
+                        self._send_json({"columns": columns, "test_cases": to_records(columns, rows)})
+                    else:
+                        self._send_text(
+                            to_csv(*table),
+                            "text/csv; charset=utf-8",
+                            headers={
+                                "Content-Disposition": f'attachment; filename="{csv_filename(run)}"'
                             },
                         )
                 elif match := re.fullmatch(r"/api/runs/([A-Za-z0-9_-]+)/events", path):

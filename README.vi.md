@@ -11,13 +11,13 @@ Mục tiêu của version này là một hệ **chạy được ngay**, dễ đ�
 
 ## Tính năng
 
-- Team 13 agent theo vai trò:
-  - Product Owner + Scrum Master
+- Team 14 agent theo vai trò:
+  - Product Owner + Scrum Master / Requirement Analyst
   - Architect + Tech Lead
   - Developer + Researcher / Analyzer / Investigator
   - Tester + Unit Test / Integration Test / System Test
   - QA
-- Năm workflow có sẵn: `feature`, `bugfix`, `code-review` (chỉ đọc, review một thay đổi git như `main...dev`), `analysis` (chỉ đọc, phân tích nguyên nhân gốc và đề xuất cách sửa) và `brainstorming` (chỉ đọc, lên kế hoạch: ý tưởng feature, công nghệ, kiến trúc, side effect)
+- Sáu workflow có sẵn: `feature`, `bugfix`, `code-review` (chỉ đọc, review một thay đổi git như `main...dev`), `analysis` (chỉ đọc, phân tích nguyên nhân gốc và đề xuất cách sửa), `brainstorming` (chỉ đọc, lên kế hoạch: ý tưởng feature, công nghệ, kiến trúc, side effect) và `requirement-analysis` (chỉ đọc, phân tích requirement của khách hàng thành câu hỏi làm rõ, use case và test case, có CSV)
 - Dashboard tối thiểu để giao việc, xem trạng thái agent, xem event/output và phê duyệt tool
 - HTTP API local, có SSE cho event và tài liệu OpenAPI
 - Mock mode để chạy thử toàn bộ workflow mà không gọi AI thật
@@ -189,7 +189,7 @@ Mọi cấu hình đến từ biến môi trường; file `.env` không được
 | `AGENT_DB` | `data/agent-team.db` | File SQLite |
 | `AGENT_APPROVAL_TIMEOUT` | `3600` | Số giây chờ approval trước khi tự từ chối |
 | `AGENT_MAX_TOOL_STEPS` | `8` | Số vòng gọi tool tối đa cho một agent. Sau vòng cuối, model được gọi thêm một lần để viết handoff từ mọi kết quả tool; tool nó còn gọi trong lần này không được chạy (`TOOL_CALLS_SKIPPED`) và handoff có ghi chú là có thể chưa xong |
-| `AGENT_MAX_QUESTIONS` | `3` | Số câu agent được hỏi bạn bằng `ask_user` trong một run (`analysis`, `brainstorming`). `0` là không hỏi: agent tự ghi giả định |
+| `AGENT_MAX_QUESTIONS` | `3` | Số câu agent được hỏi bạn bằng `ask_user` trong một run (`analysis`, `brainstorming`, `requirement-analysis`). `0` là không hỏi: agent tự ghi giả định |
 | `AGENT_MAX_FIX_ATTEMPTS` | `3` | Số lần một run được quay lại Developer để sửa khi bước test hoặc QA báo `VERDICT: FAIL` (QA báo `NO-GO` cũng tính). Hết số lần mà vẫn FAIL thì run dừng với trạng thái `failed`. `0` là không sửa: FAIL đầu tiên làm run dừng luôn |
 | `AGENT_REQUEST_TIMEOUT` | `180` | Số giây tối đa không nhận được dữ liệu nào từ AI. Khi streaming, tính từ lần cuối nhận dữ liệu chứ không phải tổng thời gian; khi không streaming, cả câu trả lời phải về trong thời gian này |
 | `AGENT_STREAM` | `1` | Yêu cầu endpoint stream câu trả lời. Endpoint không hỗ trợ thì tự gọi lại không streaming. `0` để tắt |
@@ -224,10 +224,11 @@ Chi tiết: [`docs/configuration.md`](docs/configuration.md)
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Danh sách vấn đề theo mức độ và kết luận review |
 | `analysis` | Analyzer → Researcher → Investigator → Architect → Tech Lead | Báo cáo phân tích: bằng chứng, các giả thuyết nguyên nhân gốc xếp theo khả năng, ý tưởng sửa; không sửa gì |
 | `brainstorming` | PO → (Researcher, Analyzer, Investigator cùng lúc) → Architect → Tech Lead | Báo cáo lên kế hoạch: ý tưởng feature, lựa chọn công nghệ và kiến trúc, side effect và rủi ro, kế hoạch theo giai đoạn |
+| `requirement-analysis` | Requirement Analyst → (Analyzer, Investigator cùng lúc) → QA → System Test | Với requirement khách hàng viết bằng chữ: các câu requirement kiểm chứng được, câu hỏi làm rõ kèm phương án và phương án đề xuất, use case, test case có input và kết quả mong đợi cụ thể (`GET /api/runs/{id}/test-cases.csv` hoặc `.json`). Xem [docs/requirement-analysis.md](docs/requirement-analysis.md) |
 
 Hai run có ghi file không chạy cùng lúc trên một workspace: run sau chờ (`queued`) tới khi run trước xong. `AGENT_PARALLEL=0` tắt chạy song song.
 
-Workflow `code-review`, `analysis` và `brainstorming` chỉ đọc: các bước không được cấp tool ghi file hay chạy lệnh, và nếu model vẫn gọi thì lời gọi bị từ chối mà không hỏi bạn. Kết quả là một báo cáo Markdown, hiện trên dashboard và tải được qua `GET /api/runs/{id}/report`.
+Workflow `code-review`, `analysis`, `brainstorming` và `requirement-analysis` chỉ đọc: các bước không được cấp tool ghi file hay chạy lệnh, và nếu model vẫn gọi thì lời gọi bị từ chối mà không hỏi bạn. Kết quả là một báo cáo Markdown, hiện trên dashboard và tải được qua `GET /api/runs/{id}/report`.
 
 Trong `analysis` và `brainstorming`, agent có thể hỏi lại bạn khi một điểm chưa rõ làm đổi kết quả: run dừng, câu hỏi hiện trên dashboard, bạn trả lời hoặc bỏ qua (agent tự ghi giả định). Nếu bạn đã có phân tích hay kế hoạch, dán vào ô "Phân tích hoặc kế hoạch có sẵn", hoặc bấm "Chạy tiếp từ kết quả này" ở một run cũ: các bước kiểm chứng từng nhận định (CONFIRMED, REFUTED, UNVERIFIED kèm file:line) rồi phân tích tiếp.
 
@@ -235,7 +236,7 @@ Workflow `code-review` cần một `target` git (ví dụ `main...dev`); workspa
 
 ### Workflow tự tạo
 
-Khai báo workflow trong file `.json` hoặc `.toml` (hoặc một thư mục chứa các file đó) rồi đặt `AGENT_WORKFLOWS` trỏ tới, hoặc chạy `agent-team serve --workflows PATH`. Mỗi bước chọn một trong 13 agent, tên bước, hướng dẫn riêng và tool được dùng; các bước liền nhau cùng `group` chạy cùng lúc; `fix_loop`, `ask_user`, `read_only`, `requires_target` dùng như workflow có sẵn. Workflow tự tạo hiện trên dashboard và chạy trên cùng engine, nên việc duyệt tool, command policy và chế độ chỉ đọc vẫn giữ nguyên: file chỉ chọn trong agent và tool đã có. `agent-team workflows PATH` kiểm tra file và liệt kê mọi workflow; file có lỗi thì server không khởi động và in từng lỗi. Xem [examples/workflows](examples/workflows) và [docs/workflows.md](docs/workflows.md).
+Khai báo workflow trong file `.json` hoặc `.toml` (hoặc một thư mục chứa các file đó) rồi đặt `AGENT_WORKFLOWS` trỏ tới, hoặc chạy `agent-team serve --workflows PATH`. Mỗi bước chọn một trong 14 agent, tên bước, hướng dẫn riêng và tool được dùng; các bước liền nhau cùng `group` chạy cùng lúc; `fix_loop`, `ask_user`, `read_only`, `requires_target` dùng như workflow có sẵn. Workflow tự tạo hiện trên dashboard và chạy trên cùng engine, nên việc duyệt tool, command policy và chế độ chỉ đọc vẫn giữ nguyên: file chỉ chọn trong agent và tool đã có. `agent-team workflows PATH` kiểm tra file và liệt kê mọi workflow; file có lỗi thì server không khởi động và in từng lỗi. Xem [examples/workflows](examples/workflows) và [docs/workflows.md](docs/workflows.md).
 
 ## Chạy test
 
@@ -302,7 +303,8 @@ agent-team-framework/
 ├── app/                    # Code; cài bằng pip thành package agent_team
 │   ├── cli.py              # Lệnh agent-team (serve, eval)
 │   ├── agents.py           # Định nghĩa team và quan hệ primary/subagent
-│   ├── workflows.py        # Workflow: feature, bugfix, code-review, analysis, brainstorming
+│   ├── workflows.py        # Workflow: feature, bugfix, code-review, analysis, brainstorming, requirement-analysis
+│   ├── testcases.py        # Bảng test case của kết quả ra CSV/JSON
 │   ├── custom_workflows.py # Workflow tự tạo từ file (AGENT_WORKFLOWS)
 │   ├── workflow.py         # Điều phối agent, vòng gọi tool, approval
 │   ├── config.py           # Đọc cấu hình từ biến môi trường
@@ -351,6 +353,7 @@ Chi tiết: [`docs/security.md`](docs/security.md)
 - [Eval chất lượng](docs/evals.md)
 - [Nối MCP server](docs/mcp.md)
 - [Workflow tự tạo](docs/workflows.md)
+- [Phân tích requirement](docs/requirement-analysis.md)
 - [Bảo mật](docs/security.md)
 - [Roadmap](docs/roadmap.md)
 

@@ -63,6 +63,28 @@ AGENTS: tuple[AgentDefinition, ...] = (
         ),
     ),
     AgentDefinition(
+        id="requirement-analyst",
+        name="Requirement Analyst",
+        parent_id="po",
+        kind="subagent",
+        mission="Turn a customer's written requirement into clear, testable statements and the questions to settle with the customer.",
+        responsibilities=(
+            "Requirement breakdown",
+            "Ambiguities and clarifying questions",
+            "Assumptions",
+            "Use cases",
+        ),
+        system_prompt=_prompt(
+            "requirement-analyst",
+            "Requirement Analyst (business analyst)",
+            "Read the customer's requirement word by word. Split it into small, testable statements, "
+            "find every word or case it leaves open, and turn each gap into a question for the "
+            "customer with options and a proposed default. Never fill a gap silently: an answer you "
+            "assume is an assumption and must be listed as one. Do not edit files.",
+        ),
+        tools=("list_files", "read_file", "search_text"),
+    ),
+    AgentDefinition(
         id="architect",
         name="Architect",
         parent_id=None,

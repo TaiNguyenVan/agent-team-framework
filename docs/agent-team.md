@@ -4,7 +4,7 @@
 
 | Primary agent | Subagent | Vai trò chính |
 |---|---|---|
-| PO | Scrum Master | Giá trị sản phẩm, acceptance criteria, kế hoạch sprint |
+| PO | Scrum Master, Requirement Analyst | Giá trị sản phẩm, acceptance criteria, kế hoạch sprint, phân tích requirement |
 | Architect | Tech Lead | Kiến trúc, trade-off, kế hoạch triển khai |
 | Developer | Researcher, Analyzer, Investigator | Nghiên cứu, phân tích code, điều tra vấn đề, triển khai |
 | Tester | Unit Test, Integration Test, System Test | Chiến lược và bằng chứng kiểm thử |
@@ -26,6 +26,13 @@ Tổng cộng có **5 primary agent** và **8 subagent**.
 - Chia task thành increment nhỏ.
 - Xác định owner, dependency, rủi ro và blocker.
 - Định nghĩa definition of done.
+
+### Requirement Analyst
+
+- Đọc requirement khách hàng viết bằng chữ, tách thành các câu nhỏ kiểm chứng được (R1, R2, ...).
+- Tìm mọi chỗ requirement chưa nói rõ và biến mỗi chỗ thành một câu hỏi cho khách hàng (Q1, Q2, ...), kèm phương án và phương án đề xuất.
+- Không tự lấp chỗ trống: điều tự giả định được ghi là giả định.
+- Chỉ chạy trong workflow `requirement-analysis`; chỉ đọc workspace.
 
 ### Architect
 
@@ -121,7 +128,7 @@ Prompt hiện tại yêu cầu Markdown rõ ràng, nhưng chưa ép schema cứn
 | Agent | Đọc/tìm code | Ghi file | Chạy lệnh |
 |---|---:|---:|---:|
 | PO, Scrum Master, Architect, Tech Lead | Không | Không | Không |
-| Researcher, Analyzer, Investigator | Có | Không | Không |
+| Researcher, Analyzer, Investigator, Requirement Analyst | Có | Không | Không |
 | Developer | Có | Có, cần approval | Có, cần approval |
 | Unit/Integration/System Test | Có | Không | Có, cần approval |
 | Tester, QA | Có | Không | Không |
@@ -134,11 +141,12 @@ Nguyên tắc: cấp quyền tối thiểu cho từng vai trò. Agent lập kế
 
 Không phải yêu cầu nào cũng cần cả team. Người dùng chọn workflow khi tạo run:
 
-- `feature` — tính năng mới: cả 13 agent (ví dụ bên dưới).
+- `feature` — tính năng mới: 13 agent, mọi agent trừ Requirement Analyst (ví dụ bên dưới).
 - `bugfix` — sửa lỗi: Investigator → Analyzer → Developer → Unit Test → QA.
 - `code-review` — review một thay đổi git: Analyzer → Researcher → Architect → Tech Lead → QA, chỉ đọc. Xem `architecture.md` mục 5 về cách review đi từ diff ra các tính năng liên quan.
 - `analysis` — phân tích một lỗi hay hành vi lạ mà không sửa: Analyzer → Researcher → Investigator → Architect → Tech Lead, chỉ đọc. Kết quả là báo cáo gồm bằng chứng, giả thuyết nguyên nhân gốc và ý tưởng sửa.
 - `brainstorming` — hỗ trợ lên kế hoạch cho một ý tưởng: PO → (Researcher, Analyzer, Investigator cùng lúc) → Architect → Tech Lead, chỉ đọc. Kết quả là báo cáo gồm ý tưởng feature, công nghệ, kiến trúc, side effect, rủi ro và kế hoạch.
+- `requirement-analysis` — phân tích requirement khách hàng viết bằng chữ: Requirement Analyst → (Analyzer, Investigator cùng lúc) → QA → System Test, chỉ đọc. Kết quả là câu hỏi làm rõ để trao đổi với khách hàng, use case và test case dùng cho system test. Xem `requirement-analysis.md`.
 
 Ví dụ workflow `feature` với yêu cầu: “Thêm health check cho API.”
 

@@ -61,6 +61,44 @@ ActivityCallback = Callable[[int, bool], None]
 STREAM_FALLBACK_STATUSES = frozenset({400, 404, 405, 415, 422, 501})
 
 
+MOCK_TEST_CASE_REPORT = """## {agent_id} output (mock)
+
+## Summary
+
+- Completed this stage in mock mode; replace mock mode with a real model for real analysis.
+
+## Requirement statements
+
+- R1: (mock) the requirement, split into testable statements.
+
+## Clarifying questions
+
+| ID | Question | Why it matters | Options | Proposed default | Affects |
+| --- | --- | --- | --- | --- | --- |
+| Q1 | (mock) an open question | changes the expected result | A / B | A | R1 |
+
+## Use cases
+
+- UC-01 (mock): the main flow.
+
+## Test cases
+
+{header}
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| TC-01 | UC-01 | R1 | - | positive | none | `1+2` | 3 | high |
+| TC-02 | UC-01 | R1 | Q1 | boundary | none | `-3+4` | 1 (if Q1 = A) | medium |
+| TC-03 | UC-01 | R1 | - | error | none | `2 \\| 3` | an error message | low |
+
+## Traceability
+
+- R1: TC-01, TC-02, TC-03
+
+## Open items
+
+- Q1
+"""
+
+
 class MockProvider:
     """Deterministic provider for demos and tests.
 
@@ -142,6 +180,12 @@ class MockProvider:
             )
 
         user = next((m.get("content", "") for m in messages if m.get("role") == "user"), "")
+        from .workflows import TEST_CASE_HEADER
+
+        # The last step of requirement-analysis is asked for a test case
+        # table; the mock writes a small one so the CSV export has data.
+        if TEST_CASE_HEADER in user:
+            return ChatResult(content=MOCK_TEST_CASE_REPORT.format(agent_id=agent_id, header=TEST_CASE_HEADER))
         # A test or QA step of a fix loop is asked for a verdict; the mock passes.
         verdict = "\n\nVERDICT: PASS" if "# Verdict\n" in user else ""
         return ChatResult(

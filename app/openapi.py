@@ -49,7 +49,7 @@ OPENAPI = {
                                     "task": {"type": "string"},
                                     "workflow": {
                                         "type": "string",
-                                        "enum": ["feature", "bugfix", "code-review", "analysis", "brainstorming"],
+                                        "enum": ["feature", "bugfix", "code-review", "analysis", "brainstorming", "requirement-analysis"],
                                         "default": "feature",
                                     },
                                     "target": {
@@ -117,6 +117,41 @@ OPENAPI = {
                 "responses": {
                     "200": {"description": "Markdown report", "content": {"text/markdown": {}}},
                     "404": {"description": "Run not found, or it has no result yet"},
+                },
+            }
+        },
+        "/api/runs/{run_id}/test-cases.csv": {
+            "get": {
+                "summary": "The test case table of the run's result (requirement-analysis) as CSV: "
+                "UTF-8 with a byte order mark, cells a spreadsheet would run as a formula prefixed with '",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "CSV, one row per test case", "content": {"text/csv": {}}},
+                    "404": {"description": "Run not found, or its result has no test case table"},
+                },
+            }
+        },
+        "/api/runs/{run_id}/test-cases.json": {
+            "get": {
+                "summary": "The test case table of the run's result (requirement-analysis) as JSON",
+                "parameters": [
+                    {"name": "run_id", "in": "path", "required": True, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {
+                        "description": "Columns and one object per test case",
+                        "content": {"application/json": {"schema": {
+                            "type": "object",
+                            "properties": {
+                                "columns": {"type": "array", "items": {"type": "string"}},
+                                "test_cases": {"type": "array", "items": {
+                                    "type": "object", "additionalProperties": {"type": "string"}}},
+                            },
+                        }}},
+                    },
+                    "404": {"description": "Run not found, or its result has no test case table"},
                 },
             }
         },
