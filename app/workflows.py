@@ -441,9 +441,126 @@ BRAINSTORMING = WorkflowDefinition(
     ),
 )
 
+# The fixed columns of the test case table. app/testcases.py reads the
+# table back into CSV, so keep the names stable.
+TEST_CASE_COLUMNS: tuple[str, ...] = (
+    "ID", "Use case", "Requirement", "Question", "Type", "Preconditions",
+    "Input / steps", "Expected result", "Priority",
+)
+TEST_CASE_HEADER = "| " + " | ".join(TEST_CASE_COLUMNS) + " |"
+SAME_LANGUAGE = (
+    "Write in the language of the task (the customer's requirement); keep the headings, "
+    "table columns and IDs (R1, Q1, UC-01, TC-01) exactly as given here."
+)
+ASK_ONLY_TO_UNDERSTAND = (
+    "Questions meant for the customer go in your list, not to ask_user. Call ask_user only when "
+    "you cannot even tell what the requirement is about (which product, feature or screen) and "
+    "neither the task nor the workspace says; ask at most once in this step."
+)
+
+# From a customer's written requirement to the questions to settle with the
+# customer and the use cases and test cases that the system test will use.
+# Read-only: the workspace is only read to see how the product behaves today.
+REQUIREMENT_ANALYSIS = WorkflowDefinition(
+    id="requirement-analysis",
+    name="Requirement analysis",
+    description=(
+        "Read-only analysis of a customer requirement written in plain text: testable "
+        "requirement statements, clarifying questions for the customer with proposed defaults, "
+        "and use cases that double as system test cases (also as CSV). Nothing is changed."
+    ),
+    result_agent="system-test",
+    read_only=True,
+    steps=(
+        WorkflowStep(
+            "requirement-analyst",
+            "Break down the requirement and list what to clarify",
+            "The task is a requirement from a customer. Produce: Restatement (one or two "
+            "sentences); Requirement statements, each small and testable, numbered R1, R2, ... "
+            "and quoting the customer's words it comes from; Glossary of terms that need a "
+            "precise meaning; Scope (in, out, unknown); Clarifying questions, numbered Q1, "
+            "Q2, ..., one per gap, each with why the answer matters (what would be built or "
+            "tested differently), two to four options, a proposed default and the R it affects. "
+            "Look for: words with more than one meaning, missing limits and sizes, order and "
+            "precedence, combinations and nesting, empty, invalid and extreme input, error "
+            "messages, rounding and formats, locale, and what happens to existing behavior. "
+            "If the workspace holds specs, docs or code for this feature, read them first and "
+            "cite file:line. Assumptions: what you take as given until the customer answers. "
+            + ASK_ONLY_TO_UNDERSTAND + " " + SAME_LANGUAGE + " " + NO_CHANGES,
+            READ_TOOLS + ("ask_user",),
+            prior_instructions=(
+                "The run starts from earlier analysis or the customer's answers. Mark each "
+                "earlier question ANSWERED (with the answer), STILL OPEN or NO LONGER NEEDED, "
+                "turn answers into requirement statements, and ask only what is still open."
+            ),
+        ),
+        # Two independent looks at the statements, at the same time.
+        WorkflowStep(
+            "analyzer",
+            "Current behavior in the workspace",
+            "Find the code, tests and docs of the feature this requirement is about. For each R "
+            "and Q, say what the product does today (file:line) and whether that already "
+            "answers the question, conflicts with the requirement or is missing. If the "
+            "workspace has nothing related, say so in one line and stop; do not invent code. "
+            + SAME_LANGUAGE + " " + NO_CHANGES,
+            READ_TOOLS,
+            group="explore",
+        ),
+        WorkflowStep(
+            "investigator",
+            "Edge cases and risks",
+            "For each requirement statement, list the edge cases a tester must cover: boundary "
+            "values, invalid and empty input, combinations and nesting, error handling, very "
+            "large or long input, precision and rounding, locale and formats, and non-functional "
+            "needs (speed, limits, accessibility) where they matter. Give concrete example "
+            "inputs. Name any new question the earlier list misses as N1, N2, ... with options "
+            "and a proposed default. " + SAME_LANGUAGE + " " + NO_CHANGES,
+            READ_TOOLS,
+            group="explore",
+        ),
+        WorkflowStep(
+            "qa",
+            "Acceptance criteria and coverage plan",
+            "Merge the questions (Q and N) into one list without duplicates, renumbered Q1, "
+            "Q2, ..., keeping the options and proposed default of each. For each requirement "
+            "statement, write acceptance criteria as Given / When / Then and the test conditions "
+            "to cover (positive, negative, boundary, error), and mark which conditions depend on "
+            "an open question. Do not write test cases yet. No GO/NO-GO verdict. "
+            + SAME_LANGUAGE + " " + NO_CHANGES,
+            READ_TOOLS,
+        ),
+        WorkflowStep(
+            "system-test",
+            "Use cases and test cases",
+            "Write the final document for discussing the requirement with the customer and for "
+            "system testing, from the earlier outputs. Use these headings: Summary (two or three "
+            "sentences), Requirement statements (R1, ...), Clarifying questions (a table with "
+            "ID, Question, Why it matters, Options, Proposed default, Affects; the merged list), "
+            "Assumptions, Use cases (UC-01, ...: actor, preconditions, main flow, alternative "
+            "and error flows, the R and Q it covers), Test cases, Traceability (each R with its "
+            "test cases; each open Q with the test cases whose expected result depends on it), "
+            "Open items. Under Test cases put one Markdown table with exactly this header row:\n"
+            + TEST_CASE_HEADER + "\n"
+            "and one row per test case, IDs TC-01, TC-02, ... Each test case checks one thing "
+            "with a concrete input and an exact expected result. Type is positive, negative, "
+            "boundary or error; Priority is high, medium or low. When the expected result "
+            "depends on an open question, write it for the proposed default and put the Q id "
+            "in the Question column; otherwise write -. Cover every acceptance criterion and "
+            "test condition from the coverage plan. Write a | inside a cell as \\|. "
+            + SAME_LANGUAGE + " " + NO_CHANGES,
+            READ_TOOLS,
+            prior_instructions=(
+                "Add a heading Changes since the earlier analysis right after Summary: questions "
+                "answered, requirement statements added or changed, and test cases whose "
+                "expected result changed."
+            ),
+        ),
+    ),
+)
+
 WORKFLOWS: dict[str, WorkflowDefinition] = {
     workflow.id: workflow
-    for workflow in (FEATURE, BUGFIX, CODE_REVIEW, ANALYSIS, BRAINSTORMING)
+    for workflow in (FEATURE, BUGFIX, CODE_REVIEW, ANALYSIS, BRAINSTORMING, REQUIREMENT_ANALYSIS)
 }
 DEFAULT_WORKFLOW = FEATURE.id
 

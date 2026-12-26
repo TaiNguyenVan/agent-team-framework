@@ -1,6 +1,6 @@
 # Workflow tự tạo
 
-Ngoài 5 workflow có sẵn (`feature`, `bugfix`, `code-review`, `analysis`, `brainstorming`), bạn có thể tự khai báo workflow trong file, không cần sửa code. Workflow tự tạo chạy trên cùng engine với workflow có sẵn: cùng duyệt tool, cùng resume, chạy song song, vòng sửa lỗi, `ask_user`, token, timing và báo cáo.
+Ngoài 6 workflow có sẵn (`feature`, `bugfix`, `code-review`, `analysis`, `brainstorming`, `requirement-analysis`), bạn có thể tự khai báo workflow trong file, không cần sửa code. Workflow tự tạo chạy trên cùng engine với workflow có sẵn: cùng duyệt tool, cùng resume, chạy song song, vòng sửa lỗi, `ask_user`, token, timing và báo cáo.
 
 ## Bật
 
@@ -95,7 +95,7 @@ Nhiều workflow trong một file: `{"workflows": [{...}, {...}]}` với JSON, h
 
 | Trường | Bắt buộc | Ý nghĩa |
 |---|---|---|
-| `agent` | Có | Một trong 13 agent có sẵn: `po`, `scrum-master`, `architect`, `tech-lead`, `developer`, `researcher`, `analyzer`, `investigator`, `unit-test`, `integration-test`, `system-test`, `tester`, `qa`. Mỗi agent chỉ chạy một bước trong một workflow |
+| `agent` | Có | Một trong 14 agent có sẵn: `po`, `scrum-master`, `requirement-analyst`, `architect`, `tech-lead`, `developer`, `researcher`, `analyzer`, `investigator`, `unit-test`, `integration-test`, `system-test`, `tester`, `qa`. Mỗi agent chỉ chạy một bước trong một workflow |
 | `title` | Có | Tên bước, cũng là dòng đầu của `# Your stage` trong prompt |
 | `instructions` | Không | Hướng dẫn riêng cho bước, thêm vào prompt sau tên bước. Vai trò (system prompt) của agent không đổi |
 | `tools` | Không | Tool của bước, chọn trong: `list_files`, `read_file`, `search_text`, `git_diff`, `git_log`, `git_show`, `ask_user`, `write_file`, `run_command`. Không ghi thì dùng tool có sẵn của agent. `[]` là không có tool nào (ngoài tool MCP của agent, nếu có) |

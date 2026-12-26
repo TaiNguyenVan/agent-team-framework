@@ -104,11 +104,12 @@ Mỗi run chọn một **workflow** (người dùng chọn trên dashboard hoặ
 
 | Workflow | Agent chạy | Đặc điểm |
 |---|---|---|
-| `feature` | Cả 13 agent, thứ tự bên dưới | Như v0.1 |
+| `feature` | 13 agent (mọi agent trừ Requirement Analyst), thứ tự bên dưới | Như v0.1 |
 | `bugfix` | Investigator → Analyzer → Developer → Unit Test → QA | Tìm root cause, sửa, thêm regression test |
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Chỉ đọc, cần `target` git (vd. `main...dev`) |
 | `analysis` | Analyzer → Researcher → Investigator → Architect → Tech Lead | Chỉ đọc, báo cáo nguyên nhân gốc và ý tưởng sửa, không sửa |
 | `brainstorming` | PO → [Researcher, Analyzer, Investigator] → Architect → Tech Lead | Chỉ đọc, báo cáo ý tưởng, công nghệ, kiến trúc, side effect, kế hoạch |
+| `requirement-analysis` | Requirement Analyst → [Analyzer, Investigator] → QA → System Test | Chỉ đọc, câu hỏi làm rõ, use case, test case (CSV/JSON qua `GET /api/runs/{id}/test-cases.csv`) |
 
 ### Code review nhìn cả hệ thống, không chỉ diff
 
@@ -132,6 +133,10 @@ Các bước khám phá của hai workflow (mọi bước trừ bước báo cá
 Một run có thể bắt đầu từ việc đã làm: `prior` (văn bản người dùng đưa) hoặc `continue_from` (id một run đã có `result`; kết quả đó được chép vào `prior`, run mới có `parent_run_id`). `_run_agent` đọc `prior` từ bảng `runs` và thêm mục `# Prior analysis or plan` vào prompt của mọi bước, kèm `prior_instructions` của bước đó: Analyzer đánh dấu từng nhận định CONFIRMED / REFUTED / UNVERIFIED với file:line, các bước sau bỏ cái bị bác, đào tiếp cái chưa kiểm được, và báo cáo có mục Prior analysis check (hoặc Changes from the prior plan).
 
 - `brainstorming`: PO đóng khung ý tưởng và đưa các phương án feature → Researcher (công nghệ), Analyzer (ảnh hưởng tới code hiện có), Investigator (rủi ro, side effect) chạy cùng lúc → Architect đưa 2-3 phương án kiến trúc → Tech Lead viết báo cáo và kế hoạch theo giai đoạn.
+
+### Requirement analysis: từ requirement ra câu hỏi và test case
+
+`requirement-analysis` cũng chỉ đọc, nhưng kết quả dành cho hai người đọc: khách hàng (câu hỏi làm rõ) và người làm system test (use case, test case). Requirement Analyst (agent riêng, dưới PO) tách requirement thành R1, R2, ... và câu hỏi Q1, Q2, ... → Analyzer (sản phẩm hiện làm gì, nếu workspace có code) và Investigator (edge case) chạy cùng lúc → QA gộp câu hỏi, viết acceptance criteria và điều kiện cần test → System Test viết tài liệu cuối với bảng test case có cột cố định (`TEST_CASE_COLUMNS`). Bước cuối là System Test chứ không phải QA vì nó viết được bảng đầy đủ từ kế hoạch của QA; mỗi agent chỉ chạy một lần trong một workflow. `app/testcases.py` đọc lại bảng đó từ `result` cho `GET /api/runs/{id}/test-cases.csv` và `.json`. Xem `requirement-analysis.md`.
 
 ### Workflow `feature`
 
@@ -162,7 +167,7 @@ Các bước liền nhau cùng `group` trong `WorkflowStep` là một nhóm song
 
 ### Khóa workspace
 
-Run có ghi file giữ một khóa trên workspace (`app/locks.py`): khóa file của hệ điều hành trong thư mục temp, tên theo hash đường dẫn thật của workspace. Run thứ hai trên cùng workspace, kể cả của server khác trên cùng máy, ở trạng thái `queued` với event `WORKSPACE_LOCK_WAIT` tới khi run đầu xong, và Cancel được trong lúc chờ. Khóa tự mất khi tiến trình giữ nó chết, nên không bao giờ kẹt. Run chỉ đọc (`code-review`, `analysis`, `brainstorming`) không cần khóa. `AGENT_WORKSPACE_LOCK=0` để tắt.
+Run có ghi file giữ một khóa trên workspace (`app/locks.py`): khóa file của hệ điều hành trong thư mục temp, tên theo hash đường dẫn thật của workspace. Run thứ hai trên cùng workspace, kể cả của server khác trên cùng máy, ở trạng thái `queued` với event `WORKSPACE_LOCK_WAIT` tới khi run đầu xong, và Cancel được trong lúc chờ. Khóa tự mất khi tiến trình giữ nó chết, nên không bao giờ kẹt. Run chỉ đọc (`code-review`, `analysis`, `brainstorming`, `requirement-analysis`) không cần khóa. `AGENT_WORKSPACE_LOCK=0` để tắt.
 
 ### Vòng sửa lỗi
 

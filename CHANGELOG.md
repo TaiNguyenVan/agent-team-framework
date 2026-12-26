@@ -12,6 +12,7 @@
 - Custom workflows: declare your own workflows in `.json` or `.toml` files (`AGENT_WORKFLOWS`, or `agent-team serve --workflows PATH`), with the agent, title, instructions and tools of each step, parallel groups, a fix loop, `ask_user`, `read_only` and `requires_target`. They run on the same engine, so approvals, the command policy and the read-only guard still apply. Files are checked when the server starts, with every problem listed; `agent-team workflows PATH` checks them without starting it. Examples in `examples/workflows`, docs in `docs/workflows.md`.
 - Tokens per second on the dashboard: per agent, per model and for the run, with time to first token and generation speed for streamed calls; marked as estimated when the endpoint reports no token counts. `GET /api/runs/{id}` returns `token_speed`.
 - Start a run from earlier work: `prior` (an analysis or plan you paste) or `continue_from` (a finished run's result). The analysis and brainstorming steps check each claim (CONFIRMED, REFUTED, UNVERIFIED) before building on it.
+- `requirement-analysis` workflow and a new Requirement Analyst agent (under the Product Owner): a customer requirement written in plain text becomes testable requirement statements, clarifying questions for the customer (with options and a proposed default), use cases and system test cases with concrete inputs and expected results. Read-only. The test case table is also served as CSV (opens in Excel) and JSON at `GET /api/runs/{id}/test-cases.csv` and `.json`. See `docs/requirement-analysis.md`.
 
 ### Fixed
 

@@ -460,6 +460,31 @@ Why does average() crash on an empty list?
 ...
 ```
 
+## GET /api/runs/{run_id}/test-cases.csv và .json
+
+Bảng test case trong `result` của run, thường từ workflow `requirement-analysis` (xem `requirement-analysis.md`). Bảng được tìm dưới mục `Test cases` (hoặc `Ca kiểm thử`): một bảng Markdown có cột đầu `ID` và mọi dòng bắt đầu bằng mã như `TC-01`; không có mục đó thì lấy bảng đầu tiên như vậy. `\|` trong ô là dấu `|`; ô chỉ có code (`` `2*(3+4)` ``) bỏ dấu backtick.
+
+```http
+GET /api/runs/{run_id}/test-cases.csv
+GET /api/runs/{run_id}/test-cases.json
+```
+
+- CSV: `200`, `Content-Type: text/csv; charset=utf-8`, `Content-Disposition: attachment; filename="test-cases-<run_id>.csv"`. UTF-8 có BOM để Excel đọc đúng tiếng Việt. Ô bắt đầu bằng `=`, `+`, `-` hoặc `@` (trừ ô chỉ có `-`) được thêm `'` ở đầu, để bảng tính không chạy nó như công thức.
+- JSON: `200`, `{"columns": ["ID", "Use case", ...], "test_cases": [{"ID": "TC-01", "Use case": "UC-01", ...}]}`, giá trị giữ nguyên, không thêm `'`.
+- `404` khi không có run này, hoặc `result` không có bảng test case.
+
+```json
+{
+  "columns": ["ID", "Use case", "Requirement", "Question", "Type", "Preconditions", "Input / steps", "Expected result", "Priority"],
+  "test_cases": [
+    {"ID": "TC-01", "Use case": "UC-01", "Requirement": "R1", "Question": "-", "Type": "positive",
+     "Preconditions": "", "Input / steps": "2*(3+4)", "Expected result": "14", "Priority": "high"}
+  ]
+}
+```
+
+Báo cáo Markdown (`/report`) có thêm dòng `- Test cases: N, also as CSV at ...` khi kết quả có bảng này.
+
 ## POST /api/runs/{run_id}/approve
 
 Phê duyệt hoặc từ chối một tool action đang chờ.

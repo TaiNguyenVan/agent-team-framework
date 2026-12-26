@@ -11,13 +11,13 @@ It is meant to run right away, to be easy to read, and to grow step by step. Eve
 
 ## Features
 
-- A team of 13 role agents:
-  - Product Owner + Scrum Master
+- A team of 14 role agents:
+  - Product Owner + Scrum Master / Requirement Analyst
   - Architect + Tech Lead
   - Developer + Researcher / Analyzer / Investigator
   - Tester + Unit Test / Integration Test / System Test
   - QA
-- Five workflows: `feature`, `bugfix`, `code-review` (read-only review of a git change such as `main...dev`), `analysis` (read-only root-cause analysis with fix ideas) and `brainstorming` (read-only planning: feature ideas, technology, architecture, side effects)
+- Six workflows: `feature`, `bugfix`, `code-review` (read-only review of a git change such as `main...dev`), `analysis` (read-only root-cause analysis with fix ideas), `brainstorming` (read-only planning: feature ideas, technology, architecture, side effects) and `requirement-analysis` (read-only: a customer requirement into clarifying questions, use cases and system test cases, also as CSV)
 - A minimal dashboard to start runs, follow each agent, read events and outputs, and approve tools
 - A local HTTP API with Server-Sent Events and an OpenAPI description
 - Mock mode, to run every workflow without calling a model
@@ -158,8 +158,9 @@ Every MCP tool waits for approval unless you list it under `read_only`. See [doc
 | `code-review` | Analyzer → Researcher → Architect → Tech Lead → QA | Findings by severity and a review verdict |
 | `analysis` | Analyzer → Researcher → Investigator → Architect → Tech Lead | An analysis report: evidence, ranked root-cause hypotheses and fix ideas; nothing is fixed |
 | `brainstorming` | Product Owner → (Researcher, Analyzer, Investigator at the same time) → Architect → Tech Lead | A planning report: feature ideas, technology and architecture options, side effects and risks, a phased plan |
+| `requirement-analysis` | Requirement Analyst → (Analyzer, Investigator at the same time) → QA → System Test | For a customer requirement written in plain text: testable requirement statements, clarifying questions with options and a proposed default, use cases, and test cases with concrete inputs and expected results (`GET /api/runs/{id}/test-cases.csv` or `.json`). See [docs/requirement-analysis.md](docs/requirement-analysis.md) |
 
-`code-review`, `analysis` and `brainstorming` are read-only: their steps get no tool that writes files or runs commands, and a call to one is refused without asking you, whatever the model asks for. The result is a Markdown report, shown on the dashboard and downloadable from `GET /api/runs/{id}/report`.
+`code-review`, `analysis`, `brainstorming` and `requirement-analysis` are read-only: their steps get no tool that writes files or runs commands, and a call to one is refused without asking you, whatever the model asks for. The result is a Markdown report, shown on the dashboard and downloadable from `GET /api/runs/{id}/report`.
 
 In `analysis` and `brainstorming` an agent can ask you a question when something unclear would change its result (`ask_user`, at most `AGENT_MAX_QUESTIONS`, default 3, per run): the run waits, the question shows on the dashboard, and you answer or skip it (the agent then states an assumption). If you already have an analysis or plan, paste it into "Phân tích hoặc kế hoạch có sẵn" (API: `prior`), or press "Chạy tiếp từ kết quả này" on an earlier run (API: `continue_from`): the steps check each claim (CONFIRMED, REFUTED or UNVERIFIED, with file:line) before building on it.
 
@@ -167,7 +168,7 @@ In `analysis` and `brainstorming` an agent can ask you a question when something
 
 ### Your own workflows
 
-Declare workflows in a `.json` or `.toml` file (or a folder of them) and point `AGENT_WORKFLOWS` at it, or start with `agent-team serve --workflows PATH`. Each step names one of the 13 agents, a title, optional instructions and the tools it may use; steps with the same `group` run at the same time, and `fix_loop`, `ask_user`, `read_only` and `requires_target` work as in the built-in workflows:
+Declare workflows in a `.json` or `.toml` file (or a folder of them) and point `AGENT_WORKFLOWS` at it, or start with `agent-team serve --workflows PATH`. Each step names one of the 14 agents, a title, optional instructions and the tools it may use; steps with the same `group` run at the same time, and `fix_loop`, `ask_user`, `read_only` and `requires_target` work as in the built-in workflows:
 
 ```json
 {
@@ -230,6 +231,7 @@ The documentation is in Vietnamese:
 - [Quality eval](docs/evals.md)
 - [MCP servers](docs/mcp.md)
 - [Custom workflows](docs/workflows.md)
+- [Requirement analysis](docs/requirement-analysis.md)
 - [Security](docs/security.md)
 - [Roadmap](docs/roadmap.md)
 - [Changelog](CHANGELOG.md)
